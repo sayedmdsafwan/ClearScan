@@ -1,0 +1,18 @@
+# Android build & Gradle caches
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+*.iml
+.idea/
+
+# Keystore & Secrets (NEVER commit!)
+*.keystore
+*.jks
+keystore.properties
+KEYSTORE_BACKUP_INFO.txt
+
+# OS / Temp
+.DS_Store
+Thumbs.db
+*.log

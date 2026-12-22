@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>ClearScan — Free Watermark-Free Document Scanner</title>
+  <meta name="description" content="Fast, 100% offline, watermark-free document scanner with pro 4-corner auto-crop, balanced Magic Color filter, and clean multi-page PDF export." />
+
+  <!-- PWA & iPhone Safari Support -->
+  <link rel="manifest" href="./manifest.json" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ClearScan" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+  <meta name="theme-color" id="meta-theme-color" content="#f8fafc" />
+
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- ==================== VIEW 1: WORKSPACE (HOME) ==================== -->
+    <section id="view-workspace" class="view active" aria-label="Document Workspace">
+      <header class="top-bar">
+        <div class="brand">
+          <div class="brand-mark">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 8V6a2 2 0 0 1 2-2h2"/>
+              <path d="M16 4h2a2 2 0 0 1 2 2v2"/>
+              <path d="M20 16v2a2 2 0 0 1-2 2h-2"/>
+              <path d="M8 20H6a2 2 0 0 1-2-2v-2"/>
+              <line x1="6" y1="12" x2="18" y2="12"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-name">ClearScan</span>
+            <span class="brand-sub">Studio Scanner</span>
+          </div>
+        </div>
+        <div class="top-actions">
+          <button id="btn-clear-all" class="icon-btn hidden" title="Clear session" aria-label="Clear all pages">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+          </button>
+          <button id="btn-theme-toggle" class="icon-btn" title="Switch light or dark theme" aria-label="Switch light or dark theme">
+            <svg id="icon-sun" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+            <svg id="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <main class="workspace-main">
+        <!-- Empty Hero State -->
+        <div id="empty-state" class="empty-state">
+          <div class="hero-card">
+            <div class="hero-icon-ring">
+              <svg viewBox="0 0 80 80" fill="none">
+                <rect x="18" y="12" width="44" height="56" rx="7" fill="var(--surface)" stroke="var(--border)" stroke-width="2"/>
+                <path d="M28 28h24M28 38h24M28 48h15" stroke="var(--text-muted)" stroke-width="2.6" stroke-linecap="round" opacity="0.65"/>
+                <path d="M11 23V15a4 4 0 0 1 4-4h8M69 23V15a4 4 0 0 0-4-4h-8M11 57v8a4 4 0 0 0 4 4h8M69 57v8a4 4 0 0 1-4 4h-8" stroke="var(--accent)" stroke-width="3.2" stroke-linecap="round"/>
+                <line x1="14" y1="40" x2="66" y2="40" stroke="var(--accent)" stroke-width="2.4" stroke-linecap="round" opacity="0.85"/>
+              </svg>
+            </div>
+            <h1>Crisp Scans. Zero Watermark.</h1>
+            <p>Snap with your camera or batch-import photos. Smart 4-corner auto-crop, balanced Magic Color, and clean multi-page PDFs — 100% offline on your device.</p>
+            <div class="feature-pills">
+              <span class="pill">Auto 4-Corner</span>
+              <span class="pill">Balanced Magic Color</span>
+              <span class="pill">100% Offline</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Scanned Pages Grid -->
+        <div id="pages-container" class="pages-container hidden">
+          <div class="doc-meta-bar">
+            <div class="doc-count-wrap">
+              <span id="page-count-label">0 Pages</span>
+              <span class="session-pill">Session</span>
+            </div>
+            <span class="hint-text">Tap page to edit</span>
+          </div>
+          <div id="pages-grid" class="pages-grid"></div>
+        </div>
+      </main>
+
+      <!-- Mobile-only slim floating Install Pill (auto-hidden on desktop & standalone) -->
+      <div id="install-pill" class="install-pill hidden" role="banner">
+        <img src="./icons/icon-192.png" alt="" class="install-pill-icon" />
+        <button id="btn-install-app" class="install-pill-action">Install App</button>
+        <button id="btn-install-dismiss" class="install-pill-close" aria-label="Dismiss install banner">×</button>
+      </div>
+
+      <!-- Bottom Action Dock -->
+      <footer class="bottom-dock">
+        <button id="btn-import-gallery" class="dock-btn secondary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+          <span>Gallery</span>
+        </button>
+
+        <button id="btn-open-camera" class="dock-btn primary-fab" aria-label="Scan with Camera">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span>Scan</span>
+        </button>
+
+        <button id="btn-open-export" class="dock-btn accent" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><polyline points="9 15 12 12 15 15"/></svg>
+          <span>PDF</span>
+        </button>
+      </footer>
+
+      <input type="file" id="input-gallery" accept="image/*" multiple class="hidden" />
+      <input type="file" id="input-native-camera" accept="image/*" capture="environment" class="hidden" />
+    </section>
+
+    <!-- ==================== VIEW 2: LIVE CAMERA ==================== -->
+    <section id="view-camera" class="view camera-view" aria-label="Live Camera">
+      <div class="camera-top-bar">
+        <button id="btn-camera-close" class="cam-icon-btn" aria-label="Close camera">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+        <div class="cam-pill" id="cam-status-pill">Hold steady over document</div>
+        <button id="btn-camera-native" class="cam-text-btn" title="Open phone native camera">Native</button>
+      </div>
+
+      <div class="camera-stage">
+        <video id="camera-video" autoplay playsinline muted></video>
+        <div id="camera-flash" class="camera-flash"></div>
+        <div class="camera-guide-frame">
+          <span class="corner tl"></span>
+          <span class="corner tr"></span>
+          <span class="corner bl"></span>
+          <span class="corner br"></span>
+        </div>
+      </div>
+
+      <div class="camera-controls">
+        <button id="btn-cam-gallery" class="cam-side-btn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+          <span>Gallery</span>
+        </button>
+
+        <button id="btn-shutter" class="shutter-btn" aria-label="Capture photo">
+          <span class="shutter-inner"></span>
+        </button>
+
+        <button id="btn-cam-done" class="cam-side-btn hidden">
+          <span class="cam-badge" id="cam-captured-count">0</span>
+          <span>Process</span>
+        </button>
+        <div id="cam-spacer" class="cam-side-spacer"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: 4-CORNER CROPPER ==================== -->
+    <section id="view-crop" class="view editor-view" aria-label="4-Corner Cropper">
+      <header class="editor-top-bar">
+        <button id="btn-crop-cancel" class="text-btn">Cancel</button>
+        <div class="editor-title-wrap">
+          <span class="editor-title" id="crop-title">Adjust Corners</span>
+          <span class="detect-badge" id="crop-detect-badge">Auto-detected</span>
+        </div>
+        <button id="btn-crop-batch-auto" class="text-btn accent-text hidden">Auto All</button>
+        <button id="btn-crop-reset" class="text-btn accent-text">Re-detect</button>
+      </header>
+
+      <div class="canvas-stage" id="crop-stage">
+        <canvas id="crop-canvas"></canvas>
+        <canvas id="loupe-canvas" class="loupe-canvas hidden" width="150" height="150"></canvas>
+      </div>
+
+      <footer class="editor-bottom-bar">
+        <button id="btn-crop-full" class="tool-btn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          <span>Full Page</span>
+        </button>
+        <button id="btn-crop-rotate" class="tool-btn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          <span>Rotate</span>
+        </button>
+        <button id="btn-crop-apply" class="primary-action-btn">
+          <span>Next</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="9 18 15 12 9 6"/></svg>
+        </button>
+      </footer>
+    </section>
+
+    <!-- ==================== VIEW 4: STUDIO FILTER & ENHANCE ==================== -->
+    <section id="view-filter" class="view editor-view" aria-label="Filter Studio">
+      <header class="editor-top-bar">
+        <button id="btn-filter-back" class="text-btn">Recrop</button>
+        <span class="editor-title">Enhance Scan</span>
+        <div class="editor-top-right">
+          <button id="btn-filter-compare" class="text-btn" title="Hold or click to compare original">Compare</button>
+          <button id="btn-filter-rotate" class="icon-btn dark-icon-btn" title="Rotate 90°" aria-label="Rotate 90 degrees">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="canvas-stage">
+        <canvas id="filter-canvas"></canvas>
+        <div id="filter-compare-pill" class="compare-pill hidden">Original (Before)</div>
+        <div id="filter-processing" class="processing-pill hidden">Enhancing…</div>
+      </div>
+
+      <div class="filter-panel">
+        <!-- Live Thumbnail Filter Strip -->
+        <div class="filter-strip" id="filter-presets" role="tablist">
+          <button class="filter-card active" data-filter="magic" role="tab">
+            <canvas class="filter-thumb" data-thumb="magic" width="84" height="106"></canvas>
+            <span>Magic</span>
+          </button>
+          <button class="filter-card" data-filter="soft" role="tab">
+            <canvas class="filter-thumb" data-thumb="soft" width="84" height="106"></canvas>
+            <span>Soft</span>
+          </button>
+          <button class="filter-card" data-filter="bw" role="tab">
+            <canvas class="filter-thumb" data-thumb="bw" width="84" height="106"></canvas>
+            <span>Clear B&amp;W</span>
+          </button>
+          <button class="filter-card" data-filter="gray" role="tab">
+            <canvas class="filter-thumb" data-thumb="gray" width="84" height="106"></canvas>
+            <span>Gray</span>
+          </button>
+          <button class="filter-card" data-filter="original" role="tab">
+            <canvas class="filter-thumb" data-thumb="original" width="84" height="106"></canvas>
+            <span>Original</span>
+          </button>
+        </div>
+
+        <!-- Collapsible Fine-Tune Sliders -->
+        <div class="sliders-row">
+          <label class="slider-group">
+            <div class="slider-head"><span>Brightness</span><strong id="val-brightness">0</strong></div>
+            <input type="range" id="slider-brightness" min="-45" max="45" value="0" />
+          </label>
+          <label class="slider-group">
+            <div class="slider-head"><span>Contrast</span><strong id="val-contrast">0</strong></div>
+            <input type="range" id="slider-contrast" min="-40" max="55" value="0" />
+          </label>
+        </div>
+
+        <div class="filter-actions">
+          <button id="btn-filter-save" class="primary-action-btn full-width">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg>
+            <span id="filter-save-label">Save Page</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== MODAL: SMART PDF EXPORT ==================== -->
+    <div id="modal-export" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
+      <div class="modal-sheet">
+        <div class="sheet-handle"></div>
+        <div class="modal-header">
+          <h3 id="export-modal-title">Export Clean PDF</h3>
+          <button id="btn-export-close" class="icon-btn" aria-label="Close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+
+        <div class="modal-body">
+          <div class="form-group">
+            <label for="pdf-filename">Document Name</label>
+            <div class="input-with-suffix">
+              <input type="text" id="pdf-filename" value="ClearScan_Document" autocomplete="off" />
+              <span>.pdf</span>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label>Page Size</label>
+            <div class="segmented-control" id="pdf-pagesize">
+              <button class="seg-btn active" data-value="a4">A4 Standard</button>
+              <button class="seg-btn" data-value="fit">Fit to Scan</button>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label>Quality &amp; File Size</label>
+            <div class="segmented-control" id="pdf-quality">
+              <button class="seg-btn" data-value="small">Small</button>
+              <button class="seg-btn active" data-value="balanced">Balanced</button>
+              <button class="seg-btn" data-value="hd">HD</button>
+            </div>
+          </div>
+
+          <div class="export-summary" id="export-summary">Ready • Zero watermark</div>
+        </div>
+
+        <div class="modal-footer">
+          <button id="btn-pdf-share" class="secondary-action-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+            <span>Share</span>
+          </button>
+          <button id="btn-pdf-download" class="primary-action-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>Download PDF</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: iOS INSTALL GUIDE ==================== -->
+    <div id="modal-ios-install" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-sheet">
+        <div class="sheet-handle"></div>
+        <div class="modal-header">
+          <h3>Install on iPhone</h3>
+          <button id="btn-ios-close" class="icon-btn" aria-label="Close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <ol class="ios-steps">
+          <li>Tap the <strong>Share</strong> button at the bottom of Safari.</li>
+          <li>Scroll down and tap <strong>Add to Home Screen</strong>.</li>
+          <li>Tap <strong>Add</strong> — ClearScan opens full-screen, works 100% offline, and auto-updates automatically!</li>
+        </ol>
+      </div>
+    </div>
+
+    <!-- Global Toast -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="./js/cv-engine.js"></script>
+  <script src="./js/pdf-engine.js"></script>
+  <script src="./js/app.js"></script>
+</body>
+</html>

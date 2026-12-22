@@ -1,0 +1,25 @@
+{
+  "name": "ClearScan — Document Scanner",
+  "short_name": "ClearScan",
+  "description": "Fast, 100% offline, watermark-free document scanner with pro 4-corner auto-crop, balanced Magic Color filter, and clean PDF export.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f8fafc",
+  "theme_color": "#0d9488",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

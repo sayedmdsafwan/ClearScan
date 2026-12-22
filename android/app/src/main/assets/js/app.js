@@ -1,0 +1,997 @@
+/**
+ * ClearScan Studio Controller v1.0
+ * - Auto-updating PWA Service Worker (zero reinstall on iPhone)
+ * - 60fps Corner + Edge-Midpoint Cropper with Smart Auto-Flipping Magnifier Loupe
+ * - Live Filter Thumbnail Strip + Fast Preview Canvas + Before/After Compare
+ * - Batch "Auto All" Fast-Scan + Multi-Page Session Workspace + Smart PDF Export
+ */
+(() => {
+  'use strict';
+
+  const FILTER_LABELS = {
+    magic: 'Magic',
+    soft: 'Soft',
+    bw: 'Clear B&W',
+    gray: 'Gray',
+    original: 'Original'
+  };
+
+  // ==================== STATE ====================
+  const state = {
+    pages: [], // { id, rawCanvas, corners, warpedCanvas, finalCanvas, filter, brightness, contrast }
+    editingIndex: -1,
+    pendingQueue: [],
+    currentRawCanvas: null,
+    currentCorners: null,
+    currentDetected: false,
+    currentWarpedCanvas: null,
+    currentPreviewCanvas: null, // fast <=960px preview canvas for 60fps slider response
+    currentFilter: 'magic',
+    currentBrightness: 0,
+    currentContrast: 0,
+    isComparing: false,
+    cameraStream: null,
+    camCapturedCount: 0,
+    exportPageSize: 'a4',
+    exportQuality: 'balanced',
+    activeView: 'workspace'
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const views = {
+    workspace: $('view-workspace'),
+    camera: $('view-camera'),
+    crop: $('view-crop'),
+    filter: $('view-filter')
+  };
+
+  // ==================== AUTO-UPDATING SERVICE WORKER ====================
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    let swRefreshing = false;
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+      // Check for updates whenever the user brings the PWA back to foreground
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          reg.update().catch(() => {});
+        }
+      });
+    }).catch(() => {});
+
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (swRefreshing) return;
+      // Only auto-reload seamlessly if user isn't mid-scan with unsaved pages
+      if (state.pages.length === 0 && state.activeView === 'workspace') {
+        swRefreshing = true;
+        window.location.reload();
+      } else {
+        showToast('Updated! Restart app for latest version');
+      }
+    });
+  }
+
+  // ==================== THEME & DYNAMIC THEME-COLOR ====================
+  function getEffectiveDark() {
+    const explicit = document.documentElement.getAttribute('data-theme');
+    return explicit
+      ? explicit === 'dark'
+      : window.matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+
+  function syncThemeUI() {
+    const isDark = getEffectiveDark();
+    $('icon-sun').classList.toggle('hidden', !isDark);
+    $('icon-moon').classList.toggle('hidden', isDark);
+
+    const meta = $('meta-theme-color');
+    if (meta) {
+      if (state.activeView === 'camera') meta.content = '#000000';
+      else if (state.activeView === 'crop' || state.activeView === 'filter') meta.content = '#11192c';
+      else meta.content = isDark ? '#090e1a' : '#f4f7fa';
+    }
+  }
+
+  $('btn-theme-toggle').addEventListener('click', () => {
+    const isDark = getEffectiveDark();
+    document.documentElement.setAttribute('data-theme', isDark ? 'light' : 'dark');
+    syncThemeUI();
+  });
+
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncThemeUI);
+  syncThemeUI();
+
+  // ==================== MOBILE-ONLY INSTALL PILL ====================
+  let deferredInstallPrompt = null;
+  const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+  const isMobileUA = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const isWebView = typeof window.AndroidBridge !== 'undefined';
+
+  function maybeShowInstallPill() {
+    if (isStandalone || isWebView || !isMobileUA) return;
+    if (sessionStorage.getItem('clearscan_install_dismissed') === '1') return;
+    if (deferredInstallPrompt || isIOS) {
+      $('install-pill').classList.remove('hidden');
+    }
+  }
+
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    maybeShowInstallPill();
+  });
+
+  $('btn-install-app').addEventListener('click', async () => {
+    if (deferredInstallPrompt) {
+      deferredInstallPrompt.prompt();
+      await deferredInstallPrompt.userChoice;
+      deferredInstallPrompt = null;
+      $('install-pill').classList.add('hidden');
+    } else if (isIOS) {
+      $('modal-ios-install').classList.remove('hidden');
+    }
+  });
+
+  $('btn-install-dismiss').addEventListener('click', () => {
+    sessionStorage.setItem('clearscan_install_dismissed', '1');
+    $('install-pill').classList.add('hidden');
+  });
+
+  $('btn-ios-close').addEventListener('click', () => $('modal-ios-install').classList.add('hidden'));
+  $('modal-ios-install').addEventListener('click', (e) => {
+    if (e.target === $('modal-ios-install')) $('modal-ios-install').classList.add('hidden');
+  });
+
+  if (isIOS) setTimeout(maybeShowInstallPill, 600);
+
+  // ==================== NAVIGATION & TOAST ====================
+  function showView(name) {
+    state.activeView = name;
+    Object.entries(views).forEach(([k, el]) => {
+      el.classList.toggle('active', k === name);
+    });
+    syncThemeUI();
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.remove('hidden');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
+  }
+
+  // ==================== IMAGE LOADING ====================
+  function fileToCanvas(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const maxSide = 2200;
+        let w = img.naturalWidth;
+        let h = img.naturalHeight;
+        if (Math.max(w, h) > maxSide) {
+          const s = maxSide / Math.max(w, h);
+          w = Math.round(w * s);
+          h = Math.round(h * s);
+        }
+        const c = document.createElement('canvas');
+        c.width = w;
+        c.height = h;
+        c.getContext('2d').drawImage(img, 0, 0, w, h);
+        resolve(c);
+      };
+      img.onerror = (err) => {
+        URL.revokeObjectURL(url);
+        reject(err);
+      };
+      img.src = url;
+    });
+  }
+
+  function makeDownscaledCopy(canvas, maxSide) {
+    const w = canvas.width, h = canvas.height;
+    if (Math.max(w, h) <= maxSide) return canvas;
+    const s = maxSide / Math.max(w, h);
+    const out = document.createElement('canvas');
+    out.width = Math.max(32, Math.round(w * s));
+    out.height = Math.max(32, Math.round(h * s));
+    out.getContext('2d').drawImage(canvas, 0, 0, out.width, out.height);
+    return out;
+  }
+
+  // ==================== WORKSPACE RENDER ====================
+  function renderWorkspace() {
+    const hasPages = state.pages.length > 0;
+    $('empty-state').classList.toggle('hidden', hasPages);
+    $('pages-container').classList.toggle('hidden', !hasPages);
+    $('btn-clear-all').classList.toggle('hidden', !hasPages);
+    $('btn-open-export').disabled = !hasPages;
+    $('page-count-label').textContent = `${state.pages.length} ${state.pages.length === 1 ? 'Page' : 'Pages'}`;
+
+    const grid = $('pages-grid');
+    grid.innerHTML = '';
+
+    state.pages.forEach((page, idx) => {
+      const card = document.createElement('div');
+      card.className = 'page-card';
+
+      const thumbWrap = document.createElement('div');
+      thumbWrap.className = 'page-thumb-wrap';
+      thumbWrap.onclick = () => editExistingPage(idx);
+
+      const img = document.createElement('img');
+      img.src = page.finalCanvas.toDataURL('image/jpeg', 0.72);
+      img.alt = `Page ${idx + 1}`;
+
+      const badge = document.createElement('span');
+      badge.className = 'page-number-badge';
+      badge.textContent = idx + 1;
+
+      const fTag = document.createElement('span');
+      fTag.className = 'page-filter-tag';
+      fTag.textContent = FILTER_LABELS[page.filter] || 'Magic';
+
+      thumbWrap.appendChild(img);
+      thumbWrap.appendChild(badge);
+      thumbWrap.appendChild(fTag);
+
+      const actions = document.createElement('div');
+      actions.className = 'page-card-actions';
+
+      const btnLeft = document.createElement('button');
+      btnLeft.className = 'card-mini-btn';
+      btnLeft.title = 'Move left';
+      btnLeft.disabled = idx === 0;
+      btnLeft.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="15 18 9 12 15 6"/></svg>';
+      btnLeft.onclick = () => movePage(idx, -1);
+
+      const btnRight = document.createElement('button');
+      btnRight.className = 'card-mini-btn';
+      btnRight.title = 'Move right';
+      btnRight.disabled = idx === state.pages.length - 1;
+      btnRight.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"/></svg>';
+      btnRight.onclick = () => movePage(idx, 1);
+
+      const btnDel = document.createElement('button');
+      btnDel.className = 'card-mini-btn danger';
+      btnDel.title = 'Delete page';
+      btnDel.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>';
+      btnDel.onclick = () => deletePage(idx);
+
+      actions.appendChild(btnLeft);
+      actions.appendChild(btnRight);
+      actions.appendChild(btnDel);
+
+      card.appendChild(thumbWrap);
+      card.appendChild(actions);
+      grid.appendChild(card);
+    });
+  }
+
+  function movePage(idx, delta) {
+    const target = idx + delta;
+    if (target < 0 || target >= state.pages.length) return;
+    [state.pages[idx], state.pages[target]] = [state.pages[target], state.pages[idx]];
+    renderWorkspace();
+  }
+
+  function deletePage(idx) {
+    state.pages.splice(idx, 1);
+    renderWorkspace();
+    showToast('Page removed');
+  }
+
+  $('btn-clear-all').addEventListener('click', () => {
+    if (confirm('Clear all scanned pages from this session?')) {
+      state.pages = [];
+      renderWorkspace();
+      showToast('Session cleared');
+    }
+  });
+
+  // ==================== GALLERY & NATIVE CAMERA INPUT ====================
+  $('btn-import-gallery').addEventListener('click', () => $('input-gallery').click());
+  $('btn-cam-gallery').addEventListener('click', () => {
+    stopCamera();
+    $('input-gallery').click();
+  });
+
+  $('input-gallery').addEventListener('change', async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (!files.length) return;
+
+    showToast(`Loading ${files.length} image${files.length > 1 ? 's' : ''}…`);
+    for (const f of files) {
+      try {
+        const canvas = await fileToCanvas(f);
+        state.pendingQueue.push(canvas);
+      } catch (_) {}
+    }
+    processNextInQueue();
+  });
+
+  $('input-native-camera').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const canvas = await fileToCanvas(file);
+      state.pendingQueue.push(canvas);
+      processNextInQueue();
+    } catch (_) {
+      showToast('Could not read photo');
+    }
+  });
+
+  // ==================== LIVE CAMERA ====================
+  async function openCamera() {
+    state.camCapturedCount = 0;
+    updateCamBadge();
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      $('input-native-camera').click();
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 }
+        },
+        audio: false
+      });
+      state.cameraStream = stream;
+      const video = $('camera-video');
+      video.srcObject = stream;
+      await video.play();
+      showView('camera');
+    } catch (_) {
+      showToast('Opening native camera…');
+      $('input-native-camera').click();
+    }
+  }
+
+  function stopCamera() {
+    if (state.cameraStream) {
+      state.cameraStream.getTracks().forEach((t) => t.stop());
+      state.cameraStream = null;
+    }
+    $('camera-video').srcObject = null;
+  }
+
+  function updateCamBadge() {
+    const has = state.camCapturedCount > 0;
+    $('btn-cam-done').classList.toggle('hidden', !has);
+    $('cam-spacer').classList.toggle('hidden', has);
+    $('cam-captured-count').textContent = state.camCapturedCount;
+  }
+
+  $('btn-open-camera').addEventListener('click', openCamera);
+  $('btn-camera-close').addEventListener('click', () => {
+    stopCamera();
+    if (state.pendingQueue.length > 0) processNextInQueue();
+    else showView('workspace');
+  });
+
+  $('btn-camera-native').addEventListener('click', () => {
+    stopCamera();
+    showView('workspace');
+    $('input-native-camera').click();
+  });
+
+  $('btn-shutter').addEventListener('click', () => {
+    const video = $('camera-video');
+    if (!video.videoWidth) return;
+
+    // Tactile camera shutter flash
+    const flash = $('camera-flash');
+    flash.classList.add('flash');
+    requestAnimationFrame(() => requestAnimationFrame(() => flash.classList.remove('flash')));
+
+    const c = document.createElement('canvas');
+    c.width = video.videoWidth;
+    c.height = video.videoHeight;
+    c.getContext('2d').drawImage(video, 0, 0);
+    state.pendingQueue.push(c);
+    state.camCapturedCount++;
+    updateCamBadge();
+    showToast(`Captured page ${state.camCapturedCount}`);
+  });
+
+  $('btn-cam-done').addEventListener('click', () => {
+    stopCamera();
+    processNextInQueue();
+  });
+
+  // ==================== QUEUE & EDIT FLOW ====================
+  function processNextInQueue() {
+    if (state.pendingQueue.length === 0) {
+      showView('workspace');
+      renderWorkspace();
+      return;
+    }
+    state.editingIndex = -1;
+    state.currentRawCanvas = state.pendingQueue.shift();
+    const res = CVEngine.detectDocumentCorners(state.currentRawCanvas);
+    state.currentCorners = res.corners;
+    state.currentDetected = res.detected;
+    state.currentFilter = 'magic';
+    state.currentBrightness = 0;
+    state.currentContrast = 0;
+    openCropView();
+  }
+
+  function editExistingPage(idx) {
+    const page = state.pages[idx];
+    state.editingIndex = idx;
+    state.currentRawCanvas = page.rawCanvas;
+    state.currentCorners = page.corners.map((p) => ({ ...p }));
+    state.currentDetected = true;
+    state.currentFilter = page.filter;
+    state.currentBrightness = page.brightness;
+    state.currentContrast = page.contrast;
+    openCropView();
+  }
+
+  // ==================== 60FPS 4-CORNER + EDGE-MIDPOINT CROPPER ====================
+  const cropCanvas = $('crop-canvas');
+  const cropCtx = cropCanvas.getContext('2d');
+  const loupeCanvas = $('loupe-canvas');
+  const loupeCtx = loupeCanvas.getContext('2d');
+  let dragMode = null; // { type: 'corner' | 'edge', index: 0..3, startPos, startCorners }
+  let cropDisplayRect = { w: 1, h: 1 };
+  let cropRafId = null;
+
+  function updateDetectBadge(isAuto) {
+    const badge = $('crop-detect-badge');
+    if (isAuto) {
+      badge.textContent = 'Auto-detected';
+      badge.classList.remove('manual');
+    } else {
+      badge.textContent = 'Manual adjust';
+      badge.classList.add('manual');
+    }
+  }
+
+  function openCropView() {
+    showView('crop');
+    const remaining = state.pendingQueue.length;
+    $('crop-title').textContent = remaining > 0 ? `Adjust Corners (+${remaining} more)` : 'Adjust Corners';
+    $('btn-crop-batch-auto').classList.toggle('hidden', remaining === 0);
+    $('btn-crop-reset').classList.toggle('hidden', remaining > 0);
+    updateDetectBadge(state.currentDetected);
+
+    requestAnimationFrame(() => {
+      sizeCropCanvas();
+      drawCropOverlay();
+    });
+  }
+
+  function sizeCropCanvas() {
+    const stage = $('crop-stage');
+    const raw = state.currentRawCanvas;
+    if (!raw) return;
+    const maxW = Math.max(120, stage.clientWidth - 32);
+    const maxH = Math.max(120, stage.clientHeight - 32);
+    const scale = Math.min(maxW / raw.width, maxH / raw.height);
+    const dw = Math.max(100, Math.round(raw.width * scale));
+    const dh = Math.max(100, Math.round(raw.height * scale));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    cropCanvas.style.width = `${dw}px`;
+    cropCanvas.style.height = `${dh}px`;
+    cropCanvas.width = Math.round(dw * dpr);
+    cropCanvas.height = Math.round(dh * dpr);
+    cropCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cropDisplayRect = { w: dw, h: dh };
+  }
+
+  function drawCropOverlay() {
+    cropRafId = null;
+    const { w, h } = cropDisplayRect;
+    const pts = state.currentCorners.map((p) => ({ x: p.x * w, y: p.y * h }));
+
+    cropCtx.clearRect(0, 0, w, h);
+    cropCtx.drawImage(state.currentRawCanvas, 0, 0, w, h);
+
+    // Dim outside quad
+    cropCtx.save();
+    cropCtx.fillStyle = 'rgba(6, 10, 20, 0.52)';
+    cropCtx.beginPath();
+    cropCtx.rect(0, 0, w, h);
+    cropCtx.moveTo(pts[0].x, pts[0].y);
+    cropCtx.lineTo(pts[3].x, pts[3].y);
+    cropCtx.lineTo(pts[2].x, pts[2].y);
+    cropCtx.lineTo(pts[1].x, pts[1].y);
+    cropCtx.closePath();
+    cropCtx.fill('evenodd');
+    cropCtx.restore();
+
+    // Subtle 3x3 alignment grid inside document
+    cropCtx.save();
+    cropCtx.strokeStyle = 'rgba(45, 212, 191, 0.25)';
+    cropCtx.lineWidth = 1;
+    for (const t of [1 / 3, 2 / 3]) {
+      const topX = pts[0].x + (pts[1].x - pts[0].x) * t;
+      const topY = pts[0].y + (pts[1].y - pts[0].y) * t;
+      const botX = pts[3].x + (pts[2].x - pts[3].x) * t;
+      const botY = pts[3].y + (pts[2].y - pts[3].y) * t;
+      cropCtx.beginPath(); cropCtx.moveTo(topX, topY); cropCtx.lineTo(botX, botY); cropCtx.stroke();
+
+      const lX = pts[0].x + (pts[3].x - pts[0].x) * t;
+      const lY = pts[0].y + (pts[3].y - pts[0].y) * t;
+      const rX = pts[1].x + (pts[2].x - pts[1].x) * t;
+      const rY = pts[1].y + (pts[2].y - pts[1].y) * t;
+      cropCtx.beginPath(); cropCtx.moveTo(lX, lY); cropCtx.lineTo(rX, rY); cropCtx.stroke();
+    }
+    cropCtx.restore();
+
+    // Crisp quad border
+    cropCtx.strokeStyle = '#2dd4bf';
+    cropCtx.lineWidth = 2.5;
+    cropCtx.beginPath();
+    cropCtx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < 4; i++) cropCtx.lineTo(pts[i].x, pts[i].y);
+    cropCtx.closePath();
+    cropCtx.stroke();
+
+    // Edge midpoint handles (CamScanner-style edge bars)
+    for (let i = 0; i < 4; i++) {
+      const a = pts[i], b = pts[(i + 1) % 4];
+      const mx = (a.x + b.x) * 0.5;
+      const my = (a.y + b.y) * 0.5;
+      const active = dragMode && dragMode.type === 'edge' && dragMode.index === i;
+      cropCtx.beginPath();
+      cropCtx.arc(mx, my, active ? 9 : 6.5, 0, Math.PI * 2);
+      cropCtx.fillStyle = active ? '#2dd4bf' : '#ffffff';
+      cropCtx.fill();
+      cropCtx.lineWidth = 2;
+      cropCtx.strokeStyle = '#0d9488';
+      cropCtx.stroke();
+    }
+
+    // 4 Corner handles
+    pts.forEach((p, idx) => {
+      const active = dragMode && dragMode.type === 'corner' && dragMode.index === idx;
+      cropCtx.beginPath();
+      cropCtx.arc(p.x, p.y, active ? 15 : 11.5, 0, Math.PI * 2);
+      cropCtx.fillStyle = active ? 'rgba(45, 212, 191, 0.95)' : 'rgba(13, 148, 136, 0.9)';
+      cropCtx.fill();
+      cropCtx.lineWidth = 3;
+      cropCtx.strokeStyle = '#ffffff';
+      cropCtx.stroke();
+    });
+  }
+
+  function scheduleCropDraw() {
+    if (!cropRafId) cropRafId = requestAnimationFrame(drawCropOverlay);
+  }
+
+  function drawLoupe(normPt) {
+    const raw = state.currentRawCanvas;
+    const lw = loupeCanvas.width;
+    const lh = loupeCanvas.height;
+
+    // Auto-flip loupe to opposite side so user's finger NEVER blocks it!
+    loupeCanvas.classList.toggle('right-side', normPt.x < 0.48 && normPt.y < 0.52);
+
+    const srcSize = Math.min(raw.width, raw.height) * 0.16;
+    const sx = normPt.x * raw.width - srcSize * 0.5;
+    const sy = normPt.y * raw.height - srcSize * 0.5;
+
+    loupeCtx.clearRect(0, 0, lw, lh);
+    loupeCtx.fillStyle = '#000';
+    loupeCtx.fillRect(0, 0, lw, lh);
+    loupeCtx.drawImage(raw, sx, sy, srcSize, srcSize, 0, 0, lw, lh);
+
+    // Crosshair + center dot
+    loupeCtx.strokeStyle = '#2dd4bf';
+    loupeCtx.lineWidth = 1.6;
+    loupeCtx.beginPath();
+    loupeCtx.moveTo(lw / 2 - 18, lh / 2);
+    loupeCtx.lineTo(lw / 2 + 18, lh / 2);
+    loupeCtx.moveTo(lw / 2, lh / 2 - 18);
+    loupeCtx.lineTo(lw / 2, lh / 2 + 18);
+    loupeCtx.stroke();
+
+    loupeCtx.beginPath();
+    loupeCtx.arc(lw / 2, lh / 2, 3, 0, Math.PI * 2);
+    loupeCtx.fillStyle = '#ffffff';
+    loupeCtx.fill();
+  }
+
+  function getPointerPos(e) {
+    const rect = cropCanvas.getBoundingClientRect();
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    return {
+      x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height))
+    };
+  }
+
+  function onCropPointerDown(e) {
+    const pos = getPointerPos(e);
+    // 1. Check 4 corners first (generous hit radius)
+    let bestCorner = -1, bestDist = 0.11;
+    state.currentCorners.forEach((c, idx) => {
+      const d = Math.hypot(c.x - pos.x, c.y - pos.y);
+      if (d < bestDist) { bestDist = d; bestCorner = idx; }
+    });
+
+    if (bestCorner !== -1) {
+      dragMode = { type: 'corner', index: bestCorner };
+      loupeCanvas.classList.remove('hidden');
+      drawLoupe(state.currentCorners[bestCorner]);
+      updateDetectBadge(false);
+      scheduleCropDraw();
+      return;
+    }
+
+    // 2. Check 4 edge midpoints
+    let bestEdge = -1, bestEdgeDist = 0.09;
+    for (let i = 0; i < 4; i++) {
+      const a = state.currentCorners[i];
+      const b = state.currentCorners[(i + 1) % 4];
+      const d = Math.hypot((a.x + b.x) * 0.5 - pos.x, (a.y + b.y) * 0.5 - pos.y);
+      if (d < bestEdgeDist) { bestEdgeDist = d; bestEdge = i; }
+    }
+
+    if (bestEdge !== -1) {
+      dragMode = {
+        type: 'edge',
+        index: bestEdge,
+        startPos: pos,
+        startCorners: state.currentCorners.map((p) => ({ ...p }))
+      };
+      updateDetectBadge(false);
+      scheduleCropDraw();
+    }
+  }
+
+  function onCropPointerMove(e) {
+    if (!dragMode) return;
+    e.preventDefault();
+    const pos = getPointerPos(e);
+
+    if (dragMode.type === 'corner') {
+      state.currentCorners[dragMode.index] = pos;
+      drawLoupe(pos);
+    } else if (dragMode.type === 'edge') {
+      const dx = pos.x - dragMode.startPos.x;
+      const dy = pos.y - dragMode.startPos.y;
+      const i1 = dragMode.index;
+      const i2 = (dragMode.index + 1) % 4;
+      state.currentCorners[i1] = {
+        x: Math.max(0, Math.min(1, dragMode.startCorners[i1].x + dx)),
+        y: Math.max(0, Math.min(1, dragMode.startCorners[i1].y + dy))
+      };
+      state.currentCorners[i2] = {
+        x: Math.max(0, Math.min(1, dragMode.startCorners[i2].x + dx)),
+        y: Math.max(0, Math.min(1, dragMode.startCorners[i2].y + dy))
+      };
+    }
+    scheduleCropDraw();
+  }
+
+  function onCropPointerUp() {
+    if (dragMode) {
+      dragMode = null;
+      loupeCanvas.classList.add('hidden');
+      scheduleCropDraw();
+    }
+  }
+
+  cropCanvas.addEventListener('mousedown', onCropPointerDown);
+  window.addEventListener('mousemove', onCropPointerMove);
+  window.addEventListener('mouseup', onCropPointerUp);
+  cropCanvas.addEventListener('touchstart', onCropPointerDown, { passive: true });
+  window.addEventListener('touchmove', onCropPointerMove, { passive: false });
+  window.addEventListener('touchend', onCropPointerUp);
+  window.addEventListener('resize', () => {
+    if (state.activeView === 'crop') {
+      sizeCropCanvas();
+      drawCropOverlay();
+    }
+  });
+
+  $('btn-crop-cancel').addEventListener('click', () => {
+    state.pendingQueue = [];
+    showView('workspace');
+    renderWorkspace();
+  });
+
+  $('btn-crop-reset').addEventListener('click', () => {
+    const res = CVEngine.detectDocumentCorners(state.currentRawCanvas);
+    state.currentCorners = res.corners;
+    state.currentDetected = res.detected;
+    updateDetectBadge(res.detected);
+    drawCropOverlay();
+    showToast(res.detected ? 'Corners auto-detected' : 'Could not lock border — adjust manually');
+  });
+
+  // Batch Auto-Scan All queued pages with Auto-Crop + Balanced Magic Color!
+  $('btn-crop-batch-auto').addEventListener('click', () => {
+    const batch = [{ raw: state.currentRawCanvas, corners: state.currentCorners }];
+    while (state.pendingQueue.length > 0) {
+      const raw = state.pendingQueue.shift();
+      const det = CVEngine.detectDocumentCorners(raw);
+      batch.push({ raw, corners: det.corners });
+    }
+    showToast(`Auto-scanning ${batch.length} pages…`);
+    setTimeout(() => {
+      for (const item of batch) {
+        const warped = CVEngine.warpPerspective(item.raw, item.corners, 1800);
+        const finalC = CVEngine.applyFilter(warped, 'magic', 0, 0);
+        state.pages.push({
+          id: Date.now() + Math.random(),
+          rawCanvas: item.raw,
+          corners: item.corners.map((p) => ({ ...p })),
+          warpedCanvas: warped,
+          finalCanvas: finalC,
+          filter: 'magic',
+          brightness: 0,
+          contrast: 0
+        });
+      }
+      showView('workspace');
+      renderWorkspace();
+      showToast(`${batch.length} pages scanned cleanly!`);
+    }, 30);
+  });
+
+  $('btn-crop-full').addEventListener('click', () => {
+    state.currentCorners = [
+      { x: 0.005, y: 0.005 },
+      { x: 0.995, y: 0.005 },
+      { x: 0.995, y: 0.995 },
+      { x: 0.005, y: 0.995 }
+    ];
+    updateDetectBadge(false);
+    drawCropOverlay();
+  });
+
+  $('btn-crop-rotate').addEventListener('click', () => {
+    state.currentRawCanvas = CVEngine.rotateCanvas90(state.currentRawCanvas);
+    const res = CVEngine.detectDocumentCorners(state.currentRawCanvas);
+    state.currentCorners = res.corners;
+    state.currentDetected = res.detected;
+    updateDetectBadge(res.detected);
+    sizeCropCanvas();
+    drawCropOverlay();
+  });
+
+  $('btn-crop-apply').addEventListener('click', () => {
+    state.currentWarpedCanvas = CVEngine.warpPerspective(state.currentRawCanvas, state.currentCorners, 1800);
+    state.currentPreviewCanvas = makeDownscaledCopy(state.currentWarpedCanvas, 960);
+    openFilterView();
+  });
+
+  // ==================== STUDIO FILTER VIEW (LIVE THUMBNAILS + 60FPS PREVIEW) ====================
+  const filterCanvas = $('filter-canvas');
+  let filterRaf = null;
+
+  function renderFilterThumbnails() {
+    const tiny = makeDownscaledCopy(state.currentPreviewCanvas, 110);
+    ['magic', 'soft', 'bw', 'gray', 'original'].forEach((type) => {
+      const thumbEl = document.querySelector(`canvas.filter-thumb[data-thumb="${type}"]`);
+      if (!thumbEl) return;
+      const rendered = CVEngine.applyFilter(tiny, type, 0, 0);
+      const tCtx = thumbEl.getContext('2d');
+      tCtx.clearRect(0, 0, thumbEl.width, thumbEl.height);
+      tCtx.drawImage(rendered, 0, 0, thumbEl.width, thumbEl.height);
+    });
+  }
+
+  function openFilterView() {
+    state.isComparing = false;
+    $('filter-compare-pill').classList.add('hidden');
+    $('slider-brightness').value = state.currentBrightness;
+    $('slider-contrast').value = state.currentContrast;
+    $('val-brightness').textContent = state.currentBrightness;
+    $('val-contrast').textContent = state.currentContrast;
+    $('filter-save-label').textContent = state.pendingQueue.length > 0
+      ? `Save & Next (${state.pendingQueue.length} left)`
+      : (state.editingIndex >= 0 ? 'Update Page' : 'Save Page');
+
+    document.querySelectorAll('#filter-presets .filter-card').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.filter === state.currentFilter);
+    });
+
+    showView('filter');
+    requestAnimationFrame(() => {
+      renderFilterThumbnails();
+      runFilterPreview();
+    });
+  }
+
+  function runFilterPreview() {
+    if (filterRaf) cancelAnimationFrame(filterRaf);
+    $('filter-processing').classList.remove('hidden');
+    filterRaf = requestAnimationFrame(() => {
+      const src = state.currentPreviewCanvas;
+      const shown = state.isComparing
+        ? src
+        : CVEngine.applyFilter(src, state.currentFilter, state.currentBrightness, state.currentContrast);
+      filterCanvas.width = shown.width;
+      filterCanvas.height = shown.height;
+      filterCanvas.getContext('2d').drawImage(shown, 0, 0);
+      $('filter-processing').classList.add('hidden');
+    });
+  }
+
+  document.querySelectorAll('#filter-presets .filter-card').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.currentFilter = btn.dataset.filter;
+      state.isComparing = false;
+      $('filter-compare-pill').classList.add('hidden');
+      document.querySelectorAll('#filter-presets .filter-card').forEach((b) =>
+        b.classList.toggle('active', b === btn)
+      );
+      runFilterPreview();
+    });
+  });
+
+  $('slider-brightness').addEventListener('input', (e) => {
+    state.currentBrightness = Number(e.target.value);
+    $('val-brightness').textContent = state.currentBrightness;
+    runFilterPreview();
+  });
+
+  $('slider-contrast').addEventListener('input', (e) => {
+    state.currentContrast = Number(e.target.value);
+    $('val-contrast').textContent = state.currentContrast;
+    runFilterPreview();
+  });
+
+  $('btn-filter-compare').addEventListener('click', () => {
+    state.isComparing = !state.isComparing;
+    $('filter-compare-pill').classList.toggle('hidden', !state.isComparing);
+    runFilterPreview();
+  });
+
+  $('btn-filter-rotate').addEventListener('click', () => {
+    state.currentWarpedCanvas = CVEngine.rotateCanvas90(state.currentWarpedCanvas);
+    state.currentPreviewCanvas = makeDownscaledCopy(state.currentWarpedCanvas, 960);
+    renderFilterThumbnails();
+    runFilterPreview();
+  });
+
+  $('btn-filter-back').addEventListener('click', () => openCropView());
+
+  $('btn-filter-save').addEventListener('click', () => {
+    // Render crisp full-resolution output on Save
+    const finalHighRes = CVEngine.applyFilter(
+      state.currentWarpedCanvas,
+      state.currentFilter,
+      state.currentBrightness,
+      state.currentContrast
+    );
+
+    const pageObj = {
+      id: Date.now() + Math.random(),
+      rawCanvas: state.currentRawCanvas,
+      corners: state.currentCorners.map((p) => ({ ...p })),
+      warpedCanvas: state.currentWarpedCanvas,
+      finalCanvas: finalHighRes,
+      filter: state.currentFilter,
+      brightness: state.currentBrightness,
+      contrast: state.currentContrast
+    };
+
+    if (state.editingIndex >= 0) {
+      state.pages[state.editingIndex] = pageObj;
+      showToast('Page updated');
+    } else {
+      state.pages.push(pageObj);
+      showToast(`Page ${state.pages.length} saved`);
+    }
+
+    processNextInQueue();
+  });
+
+  // ==================== SMART PDF EXPORT MODAL ====================
+  function openExportModal() {
+    if (!state.pages.length) return;
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
+    $('pdf-filename').value = `ClearScan_${stamp}`;
+    $('export-summary').textContent = `${state.pages.length} ${state.pages.length === 1 ? 'page' : 'pages'} • Zero watermark • Offline PDF`;
+    $('modal-export').classList.remove('hidden');
+  }
+
+  $('btn-open-export').addEventListener('click', openExportModal);
+  $('btn-export-close').addEventListener('click', () => $('modal-export').classList.add('hidden'));
+  $('modal-export').addEventListener('click', (e) => {
+    if (e.target === $('modal-export')) $('modal-export').classList.add('hidden');
+  });
+
+  document.querySelectorAll('#pdf-pagesize .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.exportPageSize = btn.dataset.value;
+      document.querySelectorAll('#pdf-pagesize .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  document.querySelectorAll('#pdf-quality .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.exportQuality = btn.dataset.value;
+      document.querySelectorAll('#pdf-quality .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  function buildCurrentPDF() {
+    const rawName = ($('pdf-filename').value || 'ClearScan_Document').trim().replace(/[\\/:*?"<>|]/g, '_');
+    const filename = rawName.endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+    const canvases = state.pages.map((p) => p.finalCanvas);
+    const blob = PDFEngine.generatePDF(canvases, {
+      pageSize: state.exportPageSize,
+      quality: state.exportQuality
+    });
+    return { blob, filename };
+  }
+
+  function triggerDownload(blob, filename) {
+    if (typeof window.AndroidBridge !== 'undefined' && window.AndroidBridge.savePdfBase64) {
+      const reader = new FileReader();
+      reader.onloadend = () => window.AndroidBridge.savePdfBase64(reader.result, filename);
+      reader.readAsDataURL(blob);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  $('btn-pdf-download').addEventListener('click', () => {
+    const { blob, filename } = buildCurrentPDF();
+    triggerDownload(blob, filename);
+    $('modal-export').classList.add('hidden');
+    showToast(`Saved ${filename}`);
+  });
+
+  $('btn-pdf-share').addEventListener('click', async () => {
+    const { blob, filename } = buildCurrentPDF();
+    const file = new File([blob], filename, { type: 'application/pdf' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: filename });
+        $('modal-export').classList.add('hidden');
+      } catch (err) {
+        if (err.name !== 'AbortError') showToast('Share cancelled');
+      }
+    } else {
+      triggerDownload(blob, filename);
+      $('modal-export').classList.add('hidden');
+      showToast(`Saved ${filename}`);
+    }
+  });
+
+  // Expose minimal test hook for automated verification
+  window.__ClearScanTest = {
+    loadCanvasForTest(canvas) {
+      state.pendingQueue.push(canvas);
+      processNextInQueue();
+    },
+    getState() {
+      return {
+        activeView: state.activeView,
+        pageCount: state.pages.length,
+        detected: state.currentDetected,
+        corners: state.currentCorners,
+        filter: state.currentFilter
+      };
+    }
+  };
+
+  renderWorkspace();
+})();
