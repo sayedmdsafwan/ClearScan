@@ -63,8 +63,9 @@
             <h1>Crisp Scans. Zero Watermark.</h1>
             <p>Snap with your camera or batch-import photos. Smart 4-corner auto-crop, balanced Magic Color, and clean multi-page PDFs — 100% offline on your device.</p>
             <div class="feature-pills">
-              <span class="pill">Auto 4-Corner</span>
-              <span class="pill">Balanced Magic Color</span>
+              <span class="pill">Fold Dewarp</span>
+              <span class="pill">Magic Pro</span>
+              <span class="pill">PDF &amp; JPG</span>
               <span class="pill">100% Offline</span>
             </div>
           </div>
@@ -75,7 +76,7 @@
           <div class="doc-meta-bar">
             <div class="doc-count-wrap">
               <span id="page-count-label">0 Pages</span>
-              <span class="session-pill">Session</span>
+              <span class="session-pill saved-pill" id="session-status-pill">Auto-saved</span>
             </div>
             <span class="hint-text">Tap page to edit</span>
           </div>
@@ -103,8 +104,8 @@
         </button>
 
         <button id="btn-open-export" class="dock-btn accent" disabled>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><polyline points="9 15 12 12 15 15"/></svg>
-          <span>PDF</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>Export</span>
         </button>
       </footer>
 
@@ -190,7 +191,8 @@
         <button id="btn-filter-back" class="text-btn">Recrop</button>
         <span class="editor-title">Enhance Scan</span>
         <div class="editor-top-right">
-          <button id="btn-filter-compare" class="text-btn" title="Hold or click to compare original">Compare</button>
+          <button id="btn-filter-flatten" class="toggle-chip active" title="Automatically straighten folded document waves">Flatten</button>
+          <button id="btn-filter-compare" class="text-btn" title="Toggle before and after comparison">Compare</button>
           <button id="btn-filter-rotate" class="icon-btn dark-icon-btn" title="Rotate 90°" aria-label="Rotate 90 degrees">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
           </button>
@@ -249,12 +251,12 @@
       </div>
     </section>
 
-    <!-- ==================== MODAL: SMART PDF EXPORT ==================== -->
+    <!-- ==================== MODAL: SMART PDF & JPG EXPORT ==================== -->
     <div id="modal-export" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
       <div class="modal-sheet">
         <div class="sheet-handle"></div>
         <div class="modal-header">
-          <h3 id="export-modal-title">Export Clean PDF</h3>
+          <h3 id="export-modal-title">Export Document</h3>
           <button id="btn-export-close" class="icon-btn" aria-label="Close">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
@@ -262,14 +264,22 @@
 
         <div class="modal-body">
           <div class="form-group">
-            <label for="pdf-filename">Document Name</label>
-            <div class="input-with-suffix">
-              <input type="text" id="pdf-filename" value="ClearScan_Document" autocomplete="off" />
-              <span>.pdf</span>
+            <label>Format</label>
+            <div class="segmented-control" id="export-format">
+              <button class="seg-btn active" data-value="pdf">PDF Document</button>
+              <button class="seg-btn" data-value="jpg">JPG Images</button>
             </div>
           </div>
 
           <div class="form-group">
+            <label for="pdf-filename">File Name</label>
+            <div class="input-with-suffix">
+              <input type="text" id="pdf-filename" value="ClearScan_Document" autocomplete="off" />
+              <span id="export-ext">.pdf</span>
+            </div>
+          </div>
+
+          <div class="form-group" id="pdf-pagesize-group">
             <label>Page Size</label>
             <div class="segmented-control" id="pdf-pagesize">
               <button class="seg-btn active" data-value="a4">A4 Standard</button>
@@ -287,6 +297,9 @@
           </div>
 
           <div class="export-summary" id="export-summary">Ready • Zero watermark</div>
+          <div class="export-ios-hint hidden" id="export-ios-hint">
+            On iPhone: tap <strong>Save to Files</strong> (PDF) or <strong>Save Image</strong> (Photos) in the sheet.
+          </div>
         </div>
 
         <div class="modal-footer">
@@ -296,9 +309,10 @@
           </button>
           <button id="btn-pdf-download" class="primary-action-btn">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>Download PDF</span>
+            <span id="btn-download-label">Download PDF</span>
           </button>
         </div>
+        <button id="btn-ios-preview-pdf" class="link-action-btn hidden">Open PDF in Preview Tab</button>
       </div>
     </div>
 
@@ -326,6 +340,7 @@
 
   <script src="./js/cv-engine.js"></script>
   <script src="./js/pdf-engine.js"></script>
+  <script src="./js/storage.js"></script>
   <script src="./js/app.js"></script>
 </body>
 </html>

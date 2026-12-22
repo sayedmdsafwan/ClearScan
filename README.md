@@ -12,7 +12,7 @@
 
 - **Pro 4-Corner Auto-Detection:** Dual-cue Computer Vision engine (morphological closing + adaptive local-contrast paper segmentation + Canny edge enclosure + trimmed perpendicular line-snapping) locks onto skewed documents accurately — even on cluttered desks, heavy shadows, or with a finger on the edge.
 - **60fps Interactive Cropper + Smart Magnifier Loupe:** Drag any of the 4 corners *or* 4 edge midpoints; the zoomed crosshair loupe automatically flips away from your finger so you always see pixel-accurate corners.
-- **Balanced "Magic Color" (Zero Over-Whitening):** Global paper white-balance + local morphological luminance shadow removal + percentile-anchored smooth S-curve tone mapping + subtle unsharp mask. Eliminates shadows and turns dingy paper pure neutral white while keeping light pencil notes, blue pens, red stamps, and ID photos rich and natural.
+- **Fold & Crease Dewarp + Magic Pro (CamScanner-Grade):** Multi-scale fold-tracking illumination normalization, curved-border trimming, 2-pass Radon horizontal-line fold straightening (with live **Flatten** toggle), local paper-relative ink enhancement, crease-valley cleanup, and ink-only unsharp masking. Turns creased, shadowed paper clean neutral white while keeping faint pencil notes, blue pens, red stamps, and ID photos crisp and vivid.
 - **5 Studio Filter Presets with Live Thumbnails:**
   - **Magic** *(Default)* — Shadow-free white paper, crisp dark ink, vivid color, zero blowout
   - **Soft** — Natural photo-safe lift for IDs, certificates, and colored brochures
@@ -20,8 +20,8 @@
   - **Gray** — Shadow-corrected studio monochrome
   - **Original** — Pure perspective-corrected document
 - **Before / After Compare & Fine-Tune Controls:** Instant Compare toggle, real-time Brightness & Contrast sliders, and 90° rotation.
-- **Multi-Page Session Workspace & Batch Auto-Scan:** Live camera rapid capture, native camera fallback, multi-photo gallery import with 1-tap **"Auto All"** batch scanning, page reordering, and instant privacy (session-only — zero storage bloat).
-- **Clean Pure-JS PDF Generator:** Zero dependencies, zero watermarks. Custom filename, **A4 Standard** or **Fit to Scan**, **Small / Balanced / HD** quality presets, plus native **iOS / Android Share Sheet** (WhatsApp, Files, Drive, AirDrop) and direct `.pdf` download.
+- **Multi-Page Persistent Workspace (IndexedDB) & Batch Auto-Scan:** Live camera rapid capture, native camera fallback, multi-photo gallery import with 1-tap **"Auto All"** batch scanning, page reordering, and automatic **IndexedDB session persistence** — switching apps via the Share Sheet or reloading never loses your pages until you explicitly tap Clear.
+- **PDF & JPG Image Export:** Export clean watermark-free multi-page `.pdf` **or** crisp high-res `.jpg` images (single-page quick button on every card, or batch all pages from the Export sheet). Custom filename, **A4 Standard** or **Fit to Scan**, **Small / Balanced / HD** quality presets, native **iOS / Android Share Sheet** (**Save to Files** / **Save Image** on iPhone, plus **Open PDF in Preview Tab** fallback), and scoped Android `MediaStore` saves (`Downloads/` for PDF, `Pictures/ClearScan/` for JPG).
 - **Auto-Updating iPhone Safari PWA:** Uses a Network-First Service Worker strategy — install once on iPhone and every future GitHub release updates automatically without reinstalling.
 
 ---
@@ -43,11 +43,12 @@
 
 - **100% Client-Side & Offline:** Zero servers, zero telemetry, zero external CDNs, zero third-party SDKs. Your documents never leave your phone.
 - **Zero-Build Vanilla Stack:** Pure HTML5, CSS3, and modular Vanilla JavaScript:
-  - `js/cv-engine.js` — Pure JS Computer Vision (4-corner detector, 3×3 homography warp, morphological background illumination estimator, adaptive filters)
+  - `js/cv-engine.js` — Pure JS Computer Vision (4-corner detector, 3×3 homography warp, curved-border trim, 2-pass Radon fold straightener, multi-scale Magic Pro & adaptive filters)
   - `js/pdf-engine.js` — Zero-dependency binary PDF 1.4 writer (`/DCTDecode` JPEG stream embedding)
-  - `js/app.js` — Smooth 60fps UI controller, live camera/gallery pipeline, auto-updating SW bridge
+  - `js/storage.js` — IndexedDB session store persisting raw/warped/final blobs, corners & filter state across Share Sheet switches and reloads
+  - `js/app.js` — Smooth 60fps UI controller, live camera/gallery pipeline, Fold Flatten toggle, PDF/JPG export & auto-updating SW bridge
   - `sw.js` — Network-First auto-updating Service Worker with offline cache fallback
-  - `android/` — Minimal Kotlin WebView shell (`WebViewAssetLoader` + scoped `MediaStore` PDF downloads, zero storage permissions)
+  - `android/` — Minimal Kotlin WebView shell (`WebViewAssetLoader`, scoped `MediaStore` PDF & JPG saves, `FileProvider` native sharing, zero storage permissions)
 
 ---
 

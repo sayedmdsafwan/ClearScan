@@ -18,20 +18,22 @@
 
   // ==================== STATE ====================
   const state = {
-    pages: [], // { id, rawCanvas, corners, warpedCanvas, finalCanvas, filter, brightness, contrast }
+    pages: [], // { id, rawCanvas, corners, warpedCanvas, finalCanvas, filter, brightness, contrast, flattenFolds }
     editingIndex: -1,
     pendingQueue: [],
     currentRawCanvas: null,
     currentCorners: null,
     currentDetected: false,
     currentWarpedCanvas: null,
-    currentPreviewCanvas: null, // fast <=960px preview canvas for 60fps slider response
+    currentPreviewCanvas: null, // fast <=780px preview canvas for snappy slider response
     currentFilter: 'magic',
     currentBrightness: 0,
     currentContrast: 0,
+    currentFlattenFolds: true,
     isComparing: false,
     cameraStream: null,
     camCapturedCount: 0,
+    exportFormat: 'pdf',
     exportPageSize: 'a4',
     exportQuality: 'balanced',
     activeView: 'workspace'
@@ -254,6 +256,12 @@
       btnRight.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"/></svg>';
       btnRight.onclick = () => movePage(idx, 1);
 
+      const btnImg = document.createElement('button');
+      btnImg.className = 'card-mini-btn save-img';
+      btnImg.title = 'Save page as JPG image';
+      btnImg.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
+      btnImg.onclick = () => exportSinglePageJpg(idx);
+
       const btnDel = document.createElement('button');
       btnDel.className = 'card-mini-btn danger';
       btnDel.title = 'Delete page';
@@ -262,6 +270,7 @@
 
       actions.appendChild(btnLeft);
       actions.appendChild(btnRight);
+      actions.appendChild(btnImg);
       actions.appendChild(btnDel);
 
       card.appendChild(thumbWrap);
@@ -275,18 +284,23 @@
     if (target < 0 || target >= state.pages.length) return;
     [state.pages[idx], state.pages[target]] = [state.pages[target], state.pages[idx]];
     renderWorkspace();
+    if (window.ClearScanStore) ClearScanStore.syncOrder(state.pages);
   }
 
   function deletePage(idx) {
-    state.pages.splice(idx, 1);
+    const [removed] = state.pages.splice(idx, 1);
     renderWorkspace();
+    if (window.ClearScanStore && removed) {
+      ClearScanStore.deletePage(removed.id).then(() => ClearScanStore.syncOrder(state.pages));
+    }
     showToast('Page removed');
   }
 
   $('btn-clear-all').addEventListener('click', () => {
-    if (confirm('Clear all scanned pages from this session?')) {
+    if (confirm('Clear all scanned pages from this saved session?')) {
       state.pages = [];
       renderWorkspace();
+      if (window.ClearScanStore) ClearScanStore.clearAll();
       showToast('Session cleared');
     }
   });
@@ -423,6 +437,7 @@
     state.currentFilter = 'magic';
     state.currentBrightness = 0;
     state.currentContrast = 0;
+    state.currentFlattenFolds = true;
     openCropView();
   }
 
@@ -435,6 +450,7 @@
     state.currentFilter = page.filter;
     state.currentBrightness = page.brightness;
     state.currentContrast = page.contrast;
+    state.currentFlattenFolds = page.flattenFolds !== false;
     openCropView();
   }
 
@@ -725,22 +741,26 @@
     showToast(`Auto-scanning ${batch.length} pages…`);
     setTimeout(() => {
       for (const item of batch) {
-        const warped = CVEngine.warpPerspective(item.raw, item.corners, 1800);
+        const warped = CVEngine.warpPerspective(item.raw, item.corners, 1800, { flattenFolds: true });
         const finalC = CVEngine.applyFilter(warped, 'magic', 0, 0);
-        state.pages.push({
-          id: Date.now() + Math.random(),
+        const pageObj = {
+          id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           rawCanvas: item.raw,
           corners: item.corners.map((p) => ({ ...p })),
           warpedCanvas: warped,
           finalCanvas: finalC,
           filter: 'magic',
           brightness: 0,
-          contrast: 0
-        });
+          contrast: 0,
+          flattenFolds: true
+        };
+        const order = state.pages.length;
+        state.pages.push(pageObj);
+        if (window.ClearScanStore) ClearScanStore.savePage(pageObj, order);
       }
       showView('workspace');
       renderWorkspace();
-      showToast(`${batch.length} pages scanned cleanly!`);
+      showToast(`${batch.length} pages scanned & saved!`);
     }, 30);
   });
 
@@ -765,10 +785,22 @@
     drawCropOverlay();
   });
 
+  function warpCurrentForFilter() {
+    state.currentWarpedCanvas = CVEngine.warpPerspective(
+      state.currentRawCanvas,
+      state.currentCorners,
+      1800,
+      { flattenFolds: state.currentFlattenFolds }
+    );
+    state.currentPreviewCanvas = makeDownscaledCopy(state.currentWarpedCanvas, 780);
+  }
+
   $('btn-crop-apply').addEventListener('click', () => {
-    state.currentWarpedCanvas = CVEngine.warpPerspective(state.currentRawCanvas, state.currentCorners, 1800);
-    state.currentPreviewCanvas = makeDownscaledCopy(state.currentWarpedCanvas, 960);
-    openFilterView();
+    showToast('Flattening & enhancing…');
+    setTimeout(() => {
+      warpCurrentForFilter();
+      openFilterView();
+    }, 16);
   });
 
   // ==================== STUDIO FILTER VIEW (LIVE THUMBNAILS + 60FPS PREVIEW) ====================
@@ -790,6 +822,7 @@
   function openFilterView() {
     state.isComparing = false;
     $('filter-compare-pill').classList.add('hidden');
+    $('btn-filter-flatten').classList.toggle('active', state.currentFlattenFolds);
     $('slider-brightness').value = state.currentBrightness;
     $('slider-contrast').value = state.currentContrast;
     $('val-brightness').textContent = state.currentBrightness;
@@ -848,6 +881,18 @@
     runFilterPreview();
   });
 
+  $('btn-filter-flatten').addEventListener('click', () => {
+    state.currentFlattenFolds = !state.currentFlattenFolds;
+    $('btn-filter-flatten').classList.toggle('active', state.currentFlattenFolds);
+    $('filter-processing').classList.remove('hidden');
+    setTimeout(() => {
+      warpCurrentForFilter();
+      renderFilterThumbnails();
+      runFilterPreview();
+      showToast(state.currentFlattenFolds ? 'Fold flattening ON' : 'Fold flattening OFF');
+    }, 16);
+  });
+
   $('btn-filter-compare').addEventListener('click', () => {
     state.isComparing = !state.isComparing;
     $('filter-compare-pill').classList.toggle('hidden', !state.isComparing);
@@ -856,7 +901,7 @@
 
   $('btn-filter-rotate').addEventListener('click', () => {
     state.currentWarpedCanvas = CVEngine.rotateCanvas90(state.currentWarpedCanvas);
-    state.currentPreviewCanvas = makeDownscaledCopy(state.currentWarpedCanvas, 960);
+    state.currentPreviewCanvas = makeDownscaledCopy(state.currentWarpedCanvas, 780);
     renderFilterThumbnails();
     runFilterPreview();
   });
@@ -872,35 +917,93 @@
       state.currentContrast
     );
 
+    const existingId = state.editingIndex >= 0 ? state.pages[state.editingIndex].id : null;
     const pageObj = {
-      id: Date.now() + Math.random(),
+      id: existingId || `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       rawCanvas: state.currentRawCanvas,
       corners: state.currentCorners.map((p) => ({ ...p })),
       warpedCanvas: state.currentWarpedCanvas,
       finalCanvas: finalHighRes,
       filter: state.currentFilter,
       brightness: state.currentBrightness,
-      contrast: state.currentContrast
+      contrast: state.currentContrast,
+      flattenFolds: state.currentFlattenFolds
     };
 
+    let saveOrder;
     if (state.editingIndex >= 0) {
+      saveOrder = state.editingIndex;
       state.pages[state.editingIndex] = pageObj;
-      showToast('Page updated');
+      showToast('Page updated & saved');
     } else {
+      saveOrder = state.pages.length;
       state.pages.push(pageObj);
       showToast(`Page ${state.pages.length} saved`);
+    }
+
+    if (window.ClearScanStore) {
+      ClearScanStore.savePage(pageObj, saveOrder);
     }
 
     processNextInQueue();
   });
 
-  // ==================== SMART PDF EXPORT MODAL ====================
+  // ==================== SMART PDF & JPG EXPORT (iOS PWA + ANDROID APK + DESKTOP) ====================
+  const JPG_QUALITY_MAP = { small: 0.78, balanced: 0.89, hd: 0.96 };
+
+  function canvasToJpgBlob(canvas, quality = 0.89) {
+    return new Promise((resolve) => {
+      if (canvas.toBlob) {
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', quality);
+      } else {
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        const bin = atob(dataUrl.split(',')[1]);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        resolve(new Blob([bytes], { type: 'image/jpeg' }));
+      }
+    });
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function syncExportModalUI() {
+    const isPdf = state.exportFormat === 'pdf';
+    const count = state.pages.length;
+    $('pdf-pagesize-group').classList.toggle('hidden', !isPdf);
+    $('export-ext').textContent = isPdf ? '.pdf' : (count > 1 ? '_p1.jpg' : '.jpg');
+    $('export-summary').textContent = isPdf
+      ? `${count} ${count === 1 ? 'page' : 'pages'} • Zero watermark • Offline PDF`
+      : `${count} crisp ${count === 1 ? 'JPG image' : 'JPG images'} • Zero watermark`;
+
+    if (isIOS) {
+      $('export-ios-hint').classList.remove('hidden');
+      $('btn-download-label').textContent = isPdf
+        ? 'Save PDF'
+        : (count > 1 ? `Save ${count} Images` : 'Save Image');
+      $('btn-ios-preview-pdf').classList.toggle('hidden', !isPdf);
+    } else {
+      $('export-ios-hint').classList.add('hidden');
+      $('btn-ios-preview-pdf').classList.add('hidden');
+      $('btn-download-label').textContent = isPdf
+        ? 'Download PDF'
+        : (count > 1 ? `Download ${count} JPGs` : 'Download JPG');
+    }
+  }
+
   function openExportModal() {
     if (!state.pages.length) return;
     const now = new Date();
     const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
     $('pdf-filename').value = `ClearScan_${stamp}`;
-    $('export-summary').textContent = `${state.pages.length} ${state.pages.length === 1 ? 'page' : 'pages'} • Zero watermark • Offline PDF`;
+    syncExportModalUI();
     $('modal-export').classList.remove('hidden');
   }
 
@@ -908,6 +1011,14 @@
   $('btn-export-close').addEventListener('click', () => $('modal-export').classList.add('hidden'));
   $('modal-export').addEventListener('click', (e) => {
     if (e.target === $('modal-export')) $('modal-export').classList.add('hidden');
+  });
+
+  document.querySelectorAll('#export-format .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.exportFormat = btn.dataset.value;
+      document.querySelectorAll('#export-format .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      syncExportModalUI();
+    });
   });
 
   document.querySelectorAll('#pdf-pagesize .seg-btn').forEach((btn) => {
@@ -924,56 +1035,154 @@
     });
   });
 
+  function getSafeBaseName() {
+    return ($('pdf-filename').value || 'ClearScan_Document')
+      .trim()
+      .replace(/\.(pdf|jpe?g|png)$/i, '')
+      .replace(/[\\/:*?"<>|]/g, '_') || 'ClearScan_Document';
+  }
+
   function buildCurrentPDF() {
-    const rawName = ($('pdf-filename').value || 'ClearScan_Document').trim().replace(/[\\/:*?"<>|]/g, '_');
-    const filename = rawName.endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+    const filename = `${getSafeBaseName()}.pdf`;
     const canvases = state.pages.map((p) => p.finalCanvas);
     const blob = PDFEngine.generatePDF(canvases, {
       pageSize: state.exportPageSize,
       quality: state.exportQuality
     });
-    return { blob, filename };
+    return { blob, filename, mime: 'application/pdf' };
   }
 
-  function triggerDownload(blob, filename) {
-    if (typeof window.AndroidBridge !== 'undefined' && window.AndroidBridge.savePdfBase64) {
-      const reader = new FileReader();
-      reader.onloadend = () => window.AndroidBridge.savePdfBase64(reader.result, filename);
-      reader.readAsDataURL(blob);
-      return;
+  async function buildCurrentJPGs() {
+    const base = getSafeBaseName();
+    const q = JPG_QUALITY_MAP[state.exportQuality] || 0.89;
+    const items = [];
+    for (let i = 0; i < state.pages.length; i++) {
+      const blob = await canvasToJpgBlob(state.pages[i].finalCanvas, q);
+      const filename = state.pages.length === 1 ? `${base}.jpg` : `${base}_p${i + 1}.jpg`;
+      items.push({ blob, filename, mime: 'image/jpeg' });
     }
+    return items;
+  }
+
+  async function downloadSingleBlob(blob, filename, mime) {
+    // 1. Android APK WebView native MediaStore save (PDF -> Downloads, JPG -> Pictures/ClearScan)
+    if (typeof window.AndroidBridge !== 'undefined') {
+      const dataUrl = await blobToDataUrl(blob);
+      if (window.AndroidBridge.saveFileBase64) {
+        window.AndroidBridge.saveFileBase64(dataUrl, filename, mime);
+        return true;
+      }
+      if (mime === 'application/pdf' && window.AndroidBridge.savePdfBase64) {
+        window.AndroidBridge.savePdfBase64(dataUrl, filename);
+        return true;
+      }
+    }
+
+    // 2. Desktop / Android Chrome standard browser download
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
+    a.rel = 'noopener';
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    return true;
   }
 
-  $('btn-pdf-download').addEventListener('click', () => {
-    const { blob, filename } = buildCurrentPDF();
-    triggerDownload(blob, filename);
+  async function shareOrSaveFiles(items, preferShare = false) {
+    const files = items.map((it) => new File([it.blob], it.filename, { type: it.mime }));
+
+    // Android APK WebView native Share intent (single file)
+    if (preferShare && typeof window.AndroidBridge !== 'undefined' && window.AndroidBridge.shareFileBase64 && items.length === 1) {
+      const dataUrl = await blobToDataUrl(items[0].blob);
+      window.AndroidBridge.shareFileBase64(dataUrl, items[0].filename, items[0].mime);
+      return 'shared';
+    }
+
+    // On iOS (especially standalone PWA!), <a download> silently does nothing for blobs!
+    // Native iOS Share Sheet provides 1-tap "Save to Files" (PDF) & "Save Image" (Apple Photos)!
+    if ((preferShare || isIOS) && navigator.canShare && navigator.canShare({ files })) {
+      try {
+        await navigator.share({
+          files,
+          title: items.length === 1 ? items[0].filename : `${items.length} Scanned Pages`
+        });
+        return 'shared';
+      } catch (err) {
+        if (err && err.name === 'AbortError') return 'cancelled';
+        // Fall through to open/download fallback if share failed unexpectedly
+      }
+    }
+
+    // iOS fallback if Web Share files isn't supported (e.g. older iOS): open blob in viewer tab
+    if (isIOS && items.length === 1) {
+      const url = URL.createObjectURL(items[0].blob);
+      window.open(url, '_blank', 'noopener');
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      return 'opened';
+    }
+
+    // Desktop & Android Chrome direct download (staggered slightly for multiple JPGs)
+    for (let i = 0; i < items.length; i++) {
+      await downloadSingleBlob(items[i].blob, items[i].filename, items[i].mime);
+      if (items.length > 1 && i < items.length - 1) {
+        await new Promise((r) => setTimeout(r, 260));
+      }
+    }
+    return 'downloaded';
+  }
+
+  async function exportSinglePageJpg(idx) {
+    const page = state.pages[idx];
+    if (!page) return;
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
+    const filename = `ClearScan_${stamp}_p${idx + 1}.jpg`;
+    const blob = await canvasToJpgBlob(page.finalCanvas, 0.92);
+    const res = await shareOrSaveFiles([{ blob, filename, mime: 'image/jpeg' }], isIOS);
+    if (res === 'downloaded') showToast(`Saved ${filename}`);
+    else if (res === 'shared') showToast(isIOS ? 'Done!' : `Shared ${filename}`);
+    else if (res === 'opened') showToast('Opened image — long press to save');
+  }
+
+  $('btn-pdf-download').addEventListener('click', async () => {
+    const items = state.exportFormat === 'pdf'
+      ? [buildCurrentPDF()]
+      : await buildCurrentJPGs();
+    const res = await shareOrSaveFiles(items, false);
+    if (res === 'cancelled') return;
     $('modal-export').classList.add('hidden');
-    showToast(`Saved ${filename}`);
+    if (res === 'downloaded') {
+      showToast(items.length === 1 ? `Downloaded ${items[0].filename}` : `Downloaded ${items.length} JPG images`);
+    } else if (res === 'shared') {
+      showToast('Saved / Shared!');
+    } else if (res === 'opened') {
+      showToast('Opened preview — use Share to Save to Files');
+    }
   });
 
   $('btn-pdf-share').addEventListener('click', async () => {
-    const { blob, filename } = buildCurrentPDF();
-    const file = new File([blob], filename, { type: 'application/pdf' });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file], title: filename });
-        $('modal-export').classList.add('hidden');
-      } catch (err) {
-        if (err.name !== 'AbortError') showToast('Share cancelled');
-      }
-    } else {
-      triggerDownload(blob, filename);
-      $('modal-export').classList.add('hidden');
-      showToast(`Saved ${filename}`);
+    const items = state.exportFormat === 'pdf'
+      ? [buildCurrentPDF()]
+      : await buildCurrentJPGs();
+    const res = await shareOrSaveFiles(items, true);
+    if (res === 'cancelled') return;
+    $('modal-export').classList.add('hidden');
+    if (res === 'downloaded') {
+      showToast(items.length === 1 ? `Downloaded ${items[0].filename}` : `Downloaded ${items.length} JPG images`);
+    } else if (res === 'shared') {
+      showToast('Shared cleanly!');
     }
+  });
+
+  $('btn-ios-preview-pdf').addEventListener('click', () => {
+    const { blob } = buildCurrentPDF();
+    const url = URL.createObjectURL(blob);
+    window.open(url, '_blank', 'noopener');
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    $('modal-export').classList.add('hidden');
   });
 
   // Expose minimal test hook for automated verification
@@ -988,10 +1197,22 @@
         pageCount: state.pages.length,
         detected: state.currentDetected,
         corners: state.currentCorners,
-        filter: state.currentFilter
+        filter: state.currentFilter,
+        flattenFolds: state.currentFlattenFolds,
+        exportFormat: state.exportFormat
       };
     }
   };
 
+  // Restore saved session from IndexedDB on startup so pages survive Share & reloads!
   renderWorkspace();
+  if (window.ClearScanStore) {
+    ClearScanStore.loadAllPages().then((restored) => {
+      if (restored.length > 0 && state.pages.length === 0) {
+        state.pages = restored;
+        renderWorkspace();
+        showToast(`Restored ${restored.length} saved ${restored.length === 1 ? 'page' : 'pages'}`);
+      }
+    }).catch(() => {});
+  }
 })();

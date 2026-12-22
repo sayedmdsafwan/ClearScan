@@ -18,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.webkit.WebViewAssetLoader
 import java.io.File
 import java.io.FileOutputStream
@@ -134,32 +135,75 @@ class MainActivity : AppCompatActivity() {
     inner class AndroidBridge {
         @JavascriptInterface
         fun savePdfBase64(dataUrl: String, fileName: String) {
+            saveFileBase64(dataUrl, fileName, "application/pdf")
+        }
+
+        @JavascriptInterface
+        fun saveFileBase64(dataUrl: String, fileName: String, mimeType: String) {
             try {
                 val base64 = dataUrl.substringAfter(",")
                 val bytes = Base64.decode(base64, Base64.DEFAULT)
+                val isImage = mimeType.startsWith("image/")
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                        put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
-                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                    }
-                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    uri?.let {
-                        contentResolver.openOutputStream(it)?.use { os -> os.write(bytes) }
+                    if (isImage) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                            put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+                            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ClearScan")
+                        }
+                        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        uri?.let { contentResolver.openOutputStream(it)?.use { os -> os.write(bytes) } }
+                    } else {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        }
+                        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        uri?.let { contentResolver.openOutputStream(it)?.use { os -> os.write(bytes) } }
                     }
                 } else {
-                    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                    val file = File(dir, fileName)
-                    FileOutputStream(file).use { it.write(bytes) }
+                    val dir = if (isImage) {
+                        File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "ClearScan").apply { mkdirs() }
+                    } else {
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    }
+                    FileOutputStream(File(dir, fileName)).use { it.write(bytes) }
                 }
 
+                val destLabel = if (isImage) "Pictures/ClearScan" else "Downloads"
                 runOnUiThread {
-                    Toast.makeText(this@MainActivity, "Saved to Downloads: $fileName", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "Saved to $destLabel: $fileName", Toast.LENGTH_LONG).show()
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     Toast.makeText(this@MainActivity, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun shareFileBase64(dataUrl: String, fileName: String, mimeType: String) {
+            try {
+                val base64 = dataUrl.substringAfter(",")
+                val bytes = Base64.decode(base64, Base64.DEFAULT)
+                val sharedDir = File(cacheDir, "shared").apply { mkdirs() }
+                val outFile = File(sharedDir, fileName)
+                FileOutputStream(outFile).use { it.write(bytes) }
+
+                val uri = FileProvider.getUriForFile(this@MainActivity, "${packageName}.fileprovider", outFile)
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = mimeType
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                runOnUiThread {
+                    startActivity(Intent.createChooser(intent, "Share $fileName"))
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "Share failed: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }
