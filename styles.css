@@ -263,6 +263,208 @@ html, body {
   color: var(--accent);
 }
 
+.hero-card.compact {
+  padding: 26px 22px;
+}
+
+.hero-card.compact h2 {
+  margin: 0 0 8px;
+  font-size: 1.15rem;
+  font-weight: 800;
+}
+
+/* ==================== MY DOCUMENTS LIBRARY (STACKED PDF CARDS) ==================== */
+.docs-container {
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+.docs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.doc-card {
+  display: grid;
+  grid-template-columns: 72px 1fr auto;
+  align-items: center;
+  gap: 14px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: transform 0.16s var(--ease), box-shadow 0.16s var(--ease);
+}
+
+.doc-card:active {
+  transform: scale(0.985);
+}
+
+.doc-stack {
+  position: relative;
+  width: 68px;
+  height: 86px;
+}
+
+.doc-stack.multi::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  transform: translate(5px, -4px) rotate(3.5deg);
+  z-index: 0;
+}
+
+.doc-cover {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
+.doc-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.doc-cover svg {
+  width: 26px;
+  height: 26px;
+  opacity: 0.55;
+}
+
+.doc-pdf-badge {
+  position: absolute;
+  bottom: 4px;
+  right: 4px;
+  z-index: 2;
+  background: rgba(13, 148, 136, 0.92);
+  color: #fff;
+  font-size: 0.6rem;
+  font-weight: 800;
+  padding: 2px 5px;
+  border-radius: 5px;
+  letter-spacing: 0.03em;
+}
+
+.doc-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.doc-name {
+  font-size: 0.98rem;
+  font-weight: 800;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.doc-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.doc-page-pill {
+  background: var(--accent-soft);
+  color: var(--accent);
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 700;
+}
+
+.doc-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.storage-footnote {
+  margin: 18px 4px 0;
+  text-align: center;
+  font-size: 0.73rem;
+  color: var(--text-muted);
+  opacity: 0.8;
+}
+
+/* ==================== WORKSPACE BACK CHIP & EDITABLE TITLE ==================== */
+.back-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 36px;
+  padding: 0 11px 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.back-chip svg {
+  width: 17px;
+  height: 17px;
+}
+
+.doc-title-btn {
+  flex: 1;
+  min-width: 0;
+  margin: 0 10px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.doc-title-btn:active {
+  background: var(--surface-2);
+}
+
+.doc-title-text {
+  max-width: 100%;
+  font-size: 0.94rem;
+  font-weight: 800;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.doc-title-sub {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
 /* ==================== PAGES GRID ==================== */
 .pages-container {
   max-width: 760px;

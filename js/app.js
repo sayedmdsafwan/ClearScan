@@ -1,9 +1,10 @@
 /**
- * ClearScan Studio Controller v1.0
+ * ClearScan Studio Controller v1.0.2
+ * - Multi-Document PDF Library (keep multiple grouped PDFs saved on-device via IndexedDB)
  * - Auto-updating PWA Service Worker (zero reinstall on iPhone)
  * - 60fps Corner + Edge-Midpoint Cropper with Smart Auto-Flipping Magnifier Loupe
- * - Live Filter Thumbnail Strip + Fast Preview Canvas + Before/After Compare
- * - Batch "Auto All" Fast-Scan + Multi-Page Session Workspace + Smart PDF Export
+ * - Live Filter Thumbnail Strip + Fold Dewarp + Fast Preview + Before/After Compare
+ * - Batch "Auto All" Fast-Scan + Single-PDF Grouping + PDF & JPG Export
  */
 (() => {
   'use strict';
@@ -18,7 +19,9 @@
 
   // ==================== STATE ====================
   const state = {
-    pages: [], // { id, rawCanvas, corners, warpedCanvas, finalCanvas, filter, brightness, contrast, flattenFolds }
+    docs: [], // [{ id, name, pageCount, thumbDataUrl, createdAt, updatedAt }]
+    activeDocId: null,
+    pages: [], // pages belonging to activeDocId
     editingIndex: -1,
     pendingQueue: [],
     currentRawCanvas: null,
@@ -36,11 +39,12 @@
     exportFormat: 'pdf',
     exportPageSize: 'a4',
     exportQuality: 'balanced',
-    activeView: 'workspace'
+    activeView: 'library'
   };
 
   const $ = (id) => document.getElementById(id);
   const views = {
+    library: $('view-library'),
     workspace: $('view-workspace'),
     camera: $('view-camera'),
     crop: $('view-crop'),
@@ -61,12 +65,12 @@
 
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       if (swRefreshing) return;
-      // Only auto-reload seamlessly if user isn't mid-scan with unsaved pages
-      if (state.pages.length === 0 && state.activeView === 'workspace') {
+      // Only auto-reload seamlessly if user isn't mid-scan
+      if (state.pendingQueue.length === 0 && state.activeView === 'library') {
         swRefreshing = true;
         window.location.reload();
       } else {
-        showToast('Updated! Restart app for latest version');
+        showToast('Updated! Reopen app for latest version');
       }
     });
   }
@@ -81,8 +85,8 @@
 
   function syncThemeUI() {
     const isDark = getEffectiveDark();
-    $('icon-sun').classList.toggle('hidden', !isDark);
-    $('icon-moon').classList.toggle('hidden', isDark);
+    document.querySelectorAll('.icon-sun').forEach((el) => el.classList.toggle('hidden', !isDark));
+    document.querySelectorAll('.icon-moon').forEach((el) => el.classList.toggle('hidden', isDark));
 
     const meta = $('meta-theme-color');
     if (meta) {
@@ -92,11 +96,14 @@
     }
   }
 
-  $('btn-theme-toggle').addEventListener('click', () => {
+  function toggleTheme() {
     const isDark = getEffectiveDark();
     document.documentElement.setAttribute('data-theme', isDark ? 'light' : 'dark');
     syncThemeUI();
-  });
+  }
+
+  $('btn-theme-toggle').addEventListener('click', toggleTheme);
+  $('btn-lib-theme-toggle').addEventListener('click', toggleTheme);
 
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncThemeUI);
   syncThemeUI();
@@ -203,12 +210,256 @@
     return out;
   }
 
+  // ==================== MULTI-DOCUMENT LIBRARY ====================
+  function makeDefaultDocName() {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    return `Scan_${y}${m}${d}_${hh}${mm}`;
+  }
+
+  function formatRelativeTime(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    const now = new Date();
+    const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (d.toDateString() === now.toDateString()) return `Today ${timeStr}`;
+    const dateStr = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    return `${dateStr}, ${timeStr}`;
+  }
+
+  function getActiveDoc() {
+    return state.docs.find((d) => d.id === state.activeDocId) || null;
+  }
+
+  function createDocRecord(customName) {
+    const now = Date.now();
+    const doc = {
+      id: `doc_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      name: (customName || '').trim() || makeDefaultDocName(),
+      pageCount: 0,
+      thumbDataUrl: '',
+      createdAt: now,
+      updatedAt: now
+    };
+    state.docs.unshift(doc);
+    state.activeDocId = doc.id;
+    state.pages = [];
+    if (window.ClearScanStore) ClearScanStore.saveDocMeta(doc, null);
+    return doc;
+  }
+
+  function ensureActiveDoc() {
+    let doc = getActiveDoc();
+    if (!doc) doc = createDocRecord();
+    return doc;
+  }
+
+  async function syncActiveDocMeta() {
+    const doc = getActiveDoc();
+    if (!doc) return;
+    doc.pageCount = state.pages.length;
+    doc.updatedAt = Date.now();
+    const firstCanvas = state.pages.length > 0 ? state.pages[0].finalCanvas : null;
+    if (firstCanvas) {
+      try {
+        doc.thumbDataUrl = makeDownscaledCopy(firstCanvas, 320).toDataURL('image/jpeg', 0.72);
+      } catch (_) {}
+    } else {
+      doc.thumbDataUrl = '';
+    }
+    // Keep most-recently updated document at the top
+    state.docs.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    if (window.ClearScanStore) {
+      await ClearScanStore.saveDocMeta(doc, firstCanvas);
+    }
+  }
+
+  async function openDocument(docId) {
+    const doc = state.docs.find((d) => d.id === docId);
+    if (!doc) return;
+    state.activeDocId = doc.id;
+    if (window.ClearScanStore) {
+      state.pages = await ClearScanStore.loadDocPages(doc.id);
+      if (doc.pageCount !== state.pages.length) {
+        doc.pageCount = state.pages.length;
+        ClearScanStore.saveDocMeta(doc, state.pages[0] ? state.pages[0].finalCanvas : null);
+      }
+    }
+    renderWorkspace();
+    showView('workspace');
+  }
+
+  function renameDocument(docId) {
+    const doc = state.docs.find((d) => d.id === docId);
+    if (!doc) return;
+    const next = prompt('Rename PDF document:', doc.name);
+    if (next === null) return;
+    const cleaned = next.trim().replace(/[\\/:*?"<>|]/g, '_');
+    if (!cleaned) return;
+    doc.name = cleaned;
+    doc.updatedAt = Date.now();
+    if (window.ClearScanStore) ClearScanStore.saveDocMeta(doc, null);
+    renderLibrary();
+    renderWorkspace();
+    showToast('Renamed');
+  }
+
+  async function removeDocument(docId) {
+    const doc = state.docs.find((d) => d.id === docId);
+    if (!doc) return;
+    if (!confirm(`Delete "${doc.name}" (${doc.pageCount} ${doc.pageCount === 1 ? 'page' : 'pages'})?`)) return;
+    state.docs = state.docs.filter((d) => d.id !== docId);
+    if (state.activeDocId === docId) {
+      state.activeDocId = null;
+      state.pages = [];
+    }
+    if (window.ClearScanStore) await ClearScanStore.deleteDoc(docId);
+    renderLibrary();
+    showView('library');
+    showToast('Document deleted');
+  }
+
+  async function quickExportFromLibrary(docId) {
+    const doc = state.docs.find((d) => d.id === docId);
+    if (!doc || !doc.pageCount) {
+      showToast('Add pages to this PDF first');
+      return;
+    }
+    await openDocument(docId);
+    openExportModal();
+  }
+
+  function renderLibrary() {
+    const hasDocs = state.docs.length > 0;
+    $('lib-empty-state').classList.toggle('hidden', hasDocs);
+    $('docs-container').classList.toggle('hidden', !hasDocs);
+    $('docs-count-label').textContent = `${state.docs.length} ${state.docs.length === 1 ? 'Document' : 'Documents'}`;
+
+    const list = $('docs-list');
+    list.innerHTML = '';
+
+    state.docs.forEach((doc) => {
+      const card = document.createElement('div');
+      card.className = 'doc-card';
+      card.onclick = () => openDocument(doc.id);
+
+      const stack = document.createElement('div');
+      stack.className = doc.pageCount > 1 ? 'doc-stack multi' : 'doc-stack';
+
+      const cover = document.createElement('div');
+      cover.className = 'doc-cover';
+      if (doc.thumbDataUrl) {
+        const img = document.createElement('img');
+        img.src = doc.thumbDataUrl;
+        img.alt = doc.name;
+        cover.appendChild(img);
+      } else {
+        cover.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+      }
+      const badge = document.createElement('span');
+      badge.className = 'doc-pdf-badge';
+      badge.textContent = 'PDF';
+      stack.appendChild(cover);
+      stack.appendChild(badge);
+
+      const info = document.createElement('div');
+      info.className = 'doc-info';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'doc-name';
+      nameEl.textContent = doc.name;
+
+      const metaLine = document.createElement('div');
+      metaLine.className = 'doc-meta-line';
+      const pill = document.createElement('span');
+      pill.className = 'doc-page-pill';
+      pill.textContent = `${doc.pageCount} ${doc.pageCount === 1 ? 'page' : 'pages'}`;
+      const time = document.createElement('span');
+      time.textContent = formatRelativeTime(doc.updatedAt);
+      metaLine.appendChild(pill);
+      metaLine.appendChild(time);
+
+      info.appendChild(nameEl);
+      info.appendChild(metaLine);
+
+      const actions = document.createElement('div');
+      actions.className = 'doc-card-actions';
+
+      const btnShare = document.createElement('button');
+      btnShare.className = 'card-mini-btn save-img';
+      btnShare.title = 'Export or share PDF';
+      btnShare.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+      btnShare.onclick = (e) => { e.stopPropagation(); quickExportFromLibrary(doc.id); };
+
+      const btnRename = document.createElement('button');
+      btnRename.className = 'card-mini-btn';
+      btnRename.title = 'Rename PDF';
+      btnRename.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+      btnRename.onclick = (e) => { e.stopPropagation(); renameDocument(doc.id); };
+
+      const btnDel = document.createElement('button');
+      btnDel.className = 'card-mini-btn danger';
+      btnDel.title = 'Delete PDF';
+      btnDel.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>';
+      btnDel.onclick = (e) => { e.stopPropagation(); removeDocument(doc.id); };
+
+      actions.appendChild(btnShare);
+      actions.appendChild(btnRename);
+      actions.appendChild(btnDel);
+
+      card.appendChild(stack);
+      card.appendChild(info);
+      card.appendChild(actions);
+      list.appendChild(card);
+    });
+  }
+
+  $('btn-back-to-lib').addEventListener('click', () => {
+    state.activeDocId = null;
+    state.pages = [];
+    renderLibrary();
+    showView('library');
+  });
+
+  $('btn-rename-doc').addEventListener('click', () => {
+    if (state.activeDocId) renameDocument(state.activeDocId);
+  });
+
+  $('btn-lib-new-doc').addEventListener('click', () => {
+    const suggested = makeDefaultDocName();
+    const name = prompt('Name for new PDF document:', suggested);
+    if (name === null) return;
+    createDocRecord(name.trim() || suggested);
+    renderLibrary();
+    renderWorkspace();
+    showView('workspace');
+  });
+
+  $('btn-lib-gallery').addEventListener('click', () => {
+    state.activeDocId = null;
+    state.pages = [];
+    $('input-gallery').click();
+  });
+
+  $('btn-lib-camera').addEventListener('click', () => {
+    state.activeDocId = null;
+    state.pages = [];
+    openCamera();
+  });
+
   // ==================== WORKSPACE RENDER ====================
   function renderWorkspace() {
+    const doc = getActiveDoc();
     const hasPages = state.pages.length > 0;
+    const countLabel = `${state.pages.length} ${state.pages.length === 1 ? 'page' : 'pages'}`;
+
+    $('active-doc-title').textContent = doc ? doc.name : 'Untitled Scan';
+    $('active-doc-sub').textContent = `${countLabel} • 1 PDF`;
     $('empty-state').classList.toggle('hidden', hasPages);
     $('pages-container').classList.toggle('hidden', !hasPages);
-    $('btn-clear-all').classList.toggle('hidden', !hasPages);
     $('btn-open-export').disabled = !hasPages;
     $('page-count-label').textContent = `${state.pages.length} ${state.pages.length === 1 ? 'Page' : 'Pages'}`;
 
@@ -284,25 +535,26 @@
     if (target < 0 || target >= state.pages.length) return;
     [state.pages[idx], state.pages[target]] = [state.pages[target], state.pages[idx]];
     renderWorkspace();
-    if (window.ClearScanStore) ClearScanStore.syncOrder(state.pages);
+    if (window.ClearScanStore && state.activeDocId) {
+      ClearScanStore.syncPageOrder(state.activeDocId, state.pages);
+    }
+    syncActiveDocMeta();
   }
 
   function deletePage(idx) {
     const [removed] = state.pages.splice(idx, 1);
     renderWorkspace();
     if (window.ClearScanStore && removed) {
-      ClearScanStore.deletePage(removed.id).then(() => ClearScanStore.syncOrder(state.pages));
+      ClearScanStore.deletePage(removed.id).then(() => {
+        if (state.activeDocId) ClearScanStore.syncPageOrder(state.activeDocId, state.pages);
+      });
     }
+    syncActiveDocMeta();
     showToast('Page removed');
   }
 
   $('btn-clear-all').addEventListener('click', () => {
-    if (confirm('Clear all scanned pages from this saved session?')) {
-      state.pages = [];
-      renderWorkspace();
-      if (window.ClearScanStore) ClearScanStore.clearAll();
-      showToast('Session cleared');
-    }
+    if (state.activeDocId) removeDocument(state.activeDocId);
   });
 
   // ==================== GALLERY & NATIVE CAMERA INPUT ====================
@@ -389,12 +641,14 @@
   $('btn-camera-close').addEventListener('click', () => {
     stopCamera();
     if (state.pendingQueue.length > 0) processNextInQueue();
-    else showView('workspace');
+    else if (state.activeDocId) { renderWorkspace(); showView('workspace'); }
+    else { renderLibrary(); showView('library'); }
   });
 
   $('btn-camera-native').addEventListener('click', () => {
     stopCamera();
-    showView('workspace');
+    if (state.activeDocId) showView('workspace');
+    else showView('library');
     $('input-native-camera').click();
   });
 
@@ -425,10 +679,16 @@
   // ==================== QUEUE & EDIT FLOW ====================
   function processNextInQueue() {
     if (state.pendingQueue.length === 0) {
-      showView('workspace');
-      renderWorkspace();
+      if (state.activeDocId) {
+        renderWorkspace();
+        showView('workspace');
+      } else {
+        renderLibrary();
+        showView('library');
+      }
       return;
     }
+    ensureActiveDoc();
     state.editingIndex = -1;
     state.currentRawCanvas = state.pendingQueue.shift();
     const res = CVEngine.detectDocumentCorners(state.currentRawCanvas);
@@ -717,8 +977,21 @@
 
   $('btn-crop-cancel').addEventListener('click', () => {
     state.pendingQueue = [];
-    showView('workspace');
-    renderWorkspace();
+    if (state.activeDocId && state.pages.length > 0) {
+      renderWorkspace();
+      showView('workspace');
+    } else if (state.activeDocId && state.pages.length === 0) {
+      // Drop unused empty auto-created doc if user cancelled before saving any page
+      const emptyId = state.activeDocId;
+      state.docs = state.docs.filter((d) => d.id !== emptyId);
+      state.activeDocId = null;
+      if (window.ClearScanStore) ClearScanStore.deleteDoc(emptyId);
+      renderLibrary();
+      showView('library');
+    } else {
+      renderLibrary();
+      showView('library');
+    }
   });
 
   $('btn-crop-reset').addEventListener('click', () => {
@@ -738,13 +1011,15 @@
       const det = CVEngine.detectDocumentCorners(raw);
       batch.push({ raw, corners: det.corners });
     }
-    showToast(`Auto-scanning ${batch.length} pages…`);
+    showToast(`Auto-scanning ${batch.length} pages into 1 PDF…`);
     setTimeout(() => {
+      const doc = ensureActiveDoc();
       for (const item of batch) {
         const warped = CVEngine.warpPerspective(item.raw, item.corners, 1800, { flattenFolds: true });
         const finalC = CVEngine.applyFilter(warped, 'magic', 0, 0);
         const pageObj = {
           id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          docId: doc.id,
           rawCanvas: item.raw,
           corners: item.corners.map((p) => ({ ...p })),
           warpedCanvas: warped,
@@ -756,11 +1031,12 @@
         };
         const order = state.pages.length;
         state.pages.push(pageObj);
-        if (window.ClearScanStore) ClearScanStore.savePage(pageObj, order);
+        if (window.ClearScanStore) ClearScanStore.savePage(doc.id, pageObj, order);
       }
+      syncActiveDocMeta();
       showView('workspace');
       renderWorkspace();
-      showToast(`${batch.length} pages scanned & saved!`);
+      showToast(`${batch.length} pages combined into 1 PDF!`);
     }, 30);
   });
 
@@ -917,9 +1193,11 @@
       state.currentContrast
     );
 
+    const doc = ensureActiveDoc();
     const existingId = state.editingIndex >= 0 ? state.pages[state.editingIndex].id : null;
     const pageObj = {
       id: existingId || `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      docId: doc.id,
       rawCanvas: state.currentRawCanvas,
       corners: state.currentCorners.map((p) => ({ ...p })),
       warpedCanvas: state.currentWarpedCanvas,
@@ -938,12 +1216,13 @@
     } else {
       saveOrder = state.pages.length;
       state.pages.push(pageObj);
-      showToast(`Page ${state.pages.length} saved`);
+      showToast(`Page ${state.pages.length} added to PDF`);
     }
 
     if (window.ClearScanStore) {
-      ClearScanStore.savePage(pageObj, saveOrder);
+      ClearScanStore.savePage(doc.id, pageObj, saveOrder);
     }
+    syncActiveDocMeta();
 
     processNextInQueue();
   });
@@ -1000,9 +1279,8 @@
 
   function openExportModal() {
     if (!state.pages.length) return;
-    const now = new Date();
-    const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
-    $('pdf-filename').value = `ClearScan_${stamp}`;
+    const doc = getActiveDoc();
+    $('pdf-filename').value = doc ? doc.name : makeDefaultDocName();
     syncExportModalUI();
     $('modal-export').classList.remove('hidden');
   }
@@ -1194,6 +1472,8 @@
     getState() {
       return {
         activeView: state.activeView,
+        docCount: state.docs.length,
+        activeDocId: state.activeDocId,
         pageCount: state.pages.length,
         detected: state.currentDetected,
         corners: state.currentCorners,
@@ -1204,14 +1484,15 @@
     }
   };
 
-  // Restore saved session from IndexedDB on startup so pages survive Share & reloads!
-  renderWorkspace();
+  // Restore multi-document PDF library from IndexedDB on startup!
+  renderLibrary();
   if (window.ClearScanStore) {
-    ClearScanStore.loadAllPages().then((restored) => {
-      if (restored.length > 0 && state.pages.length === 0) {
-        state.pages = restored;
-        renderWorkspace();
-        showToast(`Restored ${restored.length} saved ${restored.length === 1 ? 'page' : 'pages'}`);
+    ClearScanStore.requestPersistence();
+    ClearScanStore.loadDocs().then((docs) => {
+      state.docs = docs;
+      renderLibrary();
+      if (docs.length > 0) {
+        showToast(`${docs.length} saved ${docs.length === 1 ? 'document' : 'documents'} ready`);
       }
     }).catch(() => {});
   }

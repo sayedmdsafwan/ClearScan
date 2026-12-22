@@ -9,8 +9,8 @@ ClearScan is a 100% offline, zero-dependency document scanner distributed simult
 - `index.html`, `styles.css`, `manifest.json`, `sw.js` — PWA shell, system-default light/dark studio UI, mobile-only Install Pill, and Network-First auto-updating Service Worker.
 - `js/cv-engine.js` — Pure JS dual-cue 4-corner detector, 3×3 homography perspective warp, curved-border trim, 2-pass Radon horizontal-line fold straightener, and CamScanner-grade studio filters (`magic`, `soft`, `bw`, `gray`, `original`).
 - `js/pdf-engine.js` — Pure JS PDF 1.4 binary writer embedding `/DCTDecode` JPEG streams with zero watermarks.
-- `js/storage.js` — IndexedDB session persistence (`ClearScanSessionDB`) storing raw/warped/final blobs, crop corners, and filter state across Share sheet switches and reloads.
-- `js/app.js` — 60fps corner + edge-midpoint cropper with auto-flipping magnifier loupe, live filter thumbnail strip, Fold Flatten toggle, fast preview canvas, batch auto-scan, PDF & JPG export, and iOS/Android Share Sheet + AndroidBridge (`saveFileBase64`, `shareFileBase64`).
+- `js/storage.js` — IndexedDB v2 multi-document store (`ClearScanSessionDB`: lightweight `docs` metadata/cover store + `pages` store indexed by `docId`) with automatic migration from legacy v1 loose pages and `navigator.storage.persist()` request.
+- `js/app.js` — My Documents Library (`view-library`), Active Document Workspace (`view-workspace`), 60fps corner + edge-midpoint cropper with auto-flipping magnifier loupe, live filter thumbnail strip, Fold Flatten toggle, fast preview canvas, batch auto-scan, PDF & JPG export, and iOS/Android Share Sheet + AndroidBridge (`saveFileBase64`, `shareFileBase64`).
 - `tools/test_cv.js` — Automated Node.js test suite verifying 4-corner detection accuracy (<2.5% max corner error across cluttered/shadowed/finger-occluded scenes) and balanced Magic Color (zero over-whitening of light pencil notes, clean neutral paper, vivid colors).
 
 ## 2. Mandatory Invariants
