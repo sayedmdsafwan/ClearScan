@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClearScan Local Detection & Filter Sample Harness</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --text:#f8fafc; --muted:#94a3b8; --accent:#14b8a6; }
+    * { box-sizing: border-box; }
+    body { margin:0; padding:20px; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
+    header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:20px; }
+    h1 { margin:0; font-size:1.2rem; }
+    .controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+    button, select, label.btn { background:var(--accent); color:#042f2e; border:none; border-radius:10px; padding:9px 14px; font-weight:700; cursor:pointer; font-size:0.86rem; }
+    select { background:var(--card); color:var(--text); border:1px solid #334155; }
+    input[type=file] { display:none; }
+    .summary { color:var(--muted); font-size:0.88rem; margin-bottom:16px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(460px, 1fr)); gap:16px; }
+    .card { background:var(--card); border-radius:14px; padding:14px; border:1px solid #334155; }
+    .card-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; font-size:0.84rem; gap:8px; }
+    .badge { padding:3px 8px; border-radius:999px; font-weight:700; font-size:0.74rem; }
+    .badge.ok { background:rgba(20,184,166,0.2); color:#5eead4; }
+    .badge.fail { background:rgba(239,68,68,0.2); color:#fca5a5; }
+    .pair { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+    .pair canvas { width:100%; height:auto; border-radius:8px; background:#020617; display:block; }
+    .cap { font-size:0.74rem; color:var(--muted); margin-top:4px; text-align:center; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>ClearScan — Real Photo Detection & Filter Test Harness</h1>
+      <div class="summary" id="summary">Pick photos from <code>tools/samples/</code> (gitignored) to inspect detected 4-corners and side-by-side Magic output.</div>
+    </div>
+    <div class="controls">
+      <label class="btn" for="pick-files">Select Sample Photos</label>
+      <input id="pick-files" type="file" accept="image/*" multiple />
+      <select id="filter-mode">
+        <option value="magic" selected>Magic</option>
+        <option value="lighten">Lighten</option>
+        <option value="gray">Gray</option>
+        <option value="bw">B&amp;W (Sauvola)</option>
+        <option value="original">Original</option>
+      </select>
+    </div>
+  </header>
+  <div class="grid" id="grid"></div>
+
+  <script src="../js/cv-engine.js"></script>
+  <script>
+    const grid = document.getElementById('grid');
+    const summary = document.getElementById('summary');
+    const modeSelect = document.getElementById('filter-mode');
+    let loadedFiles = [];
+
+    function loadImg(file) {
+      return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+        img.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
+        img.src = url;
+      });
+    }
+
+    async function renderAll() {
+      grid.innerHTML = '';
+      if (!loadedFiles.length) return;
+      const mode = modeSelect.value;
+      let detectedCnt = 0;
+
+      for (const file of loadedFiles) {
+        const img = await loadImg(file);
+        const src = document.createElement('canvas');
+        const scale = Math.min(1, 1400 / Math.max(img.naturalWidth, img.naturalHeight));
+        src.width = Math.round(img.naturalWidth * scale);
+        src.height = Math.round(img.naturalHeight * scale);
+        src.getContext('2d').drawImage(img, 0, 0, src.width, src.height);
+
+        const t0 = performance.now();
+        const det = CVEngine.detectDocumentCorners(src);
+        const detMs = Math.round(performance.now() - t0);
+        if (det.detected) detectedCnt++;
+        const q = CVEngine.analyzeCaptureQuality(src);
+
+        const t1 = performance.now();
+        const warped = CVEngine.warpPerspective(src, det.corners, 1200, { flattenFolds: false });
+        const filtered = CVEngine.applyFilter(warped, mode, 0, 0);
+        const procMs = Math.round(performance.now() - t1);
+
+        // Draw detected quad on preview
+        const detCanvas = document.createElement('canvas');
+        detCanvas.width = src.width;
+        detCanvas.height = src.height;
+        const dCtx = detCanvas.getContext('2d');
+        dCtx.drawImage(src, 0, 0);
+        const pts = det.corners.map((p) => ({ x: p.x * src.width, y: p.y * src.height }));
+        dCtx.strokeStyle = det.detected ? '#14b8a6' : '#ef4444';
+        dCtx.lineWidth = Math.max(4, src.width * 0.006);
+        dCtx.beginPath();
+        dCtx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < 4; i++) dCtx.lineTo(pts[i].x, pts[i].y);
+        dCtx.closePath();
+        dCtx.stroke();
+        pts.forEach((p) => {
+          dCtx.beginPath();
+          dCtx.arc(p.x, p.y, Math.max(8, src.width * 0.012), 0, Math.PI * 2);
+          dCtx.fillStyle = '#fff';
+          dCtx.fill();
+          dCtx.stroke();
+        });
+
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `
+          <div class="card-head">
+            <strong>${file.name}</strong>
+            <span class="badge ${det.detected ? 'ok' : 'fail'}">
+              ${det.detected ? 'DETECTED' : 'FALLBACK'} • conf ${det.confidence.toFixed(2)} • ${detMs}ms
+            </span>
+          </div>
+          <div class="pair"></div>
+          <div class="cap">BlurScore: ${q.blurScore.toFixed(0)} ${q.isBlurry ? '(BLURRY)' : '(Sharp)'} • MeanL: ${q.meanLuma.toFixed(0)} ${q.isDark ? '(DARK)' : '(OK)'} • Warp+${mode}: ${procMs}ms</div>
+        `;
+        const pair = card.querySelector('.pair');
+        pair.appendChild(detCanvas);
+        pair.appendChild(filtered);
+        grid.appendChild(card);
+
+        src.width = src.height = 0;
+        warped.width = warped.height = 0;
+      }
+
+      summary.textContent = `Evaluated ${loadedFiles.length} sample(s): ${detectedCnt}/${loadedFiles.length} detected.`;
+    }
+
+    document.getElementById('pick-files').addEventListener('change', (e) => {
+      loadedFiles = Array.from(e.target.files || []);
+      renderAll();
+    });
+    modeSelect.addEventListener('change', renderAll);
+  </script>
+</body>
+</html>

@@ -285,15 +285,17 @@
       perim += Math.hypot(b.x - a.x, b.y - a.y);
     }
 
-    // 1. Try Douglas-Peucker epsilon sweep
+    // 1. Reduce hull via Douglas-Peucker, then ALWAYS verify against max-area inscribed quad
+    //    (prevents douglasPeuckerClosed's arbitrary ring[0] anchor from clipping a true corner)
     let simplified = hull;
+    let dpQuad = null;
     for (let f = 0.01; f <= 0.14; f += 0.008) {
       const cand = douglasPeuckerClosed(hull, perim * f);
-      if (cand.length === 4) {
+      if (cand.length === 4 && !dpQuad) {
         const q = orderCorners(cand);
-        if (isConvexAndValidQuad(q, w, h)) return q;
+        if (isConvexAndValidQuad(q, w, h)) dpQuad = q;
       }
-      if (cand.length <= 16 && cand.length >= 4) simplified = cand;
+      if (simplified === hull && cand.length <= 18 && cand.length >= 4) simplified = cand;
     }
 
     // 2. Max-area inscribed quadrilateral search on reduced hull (<=18 pts)
@@ -305,8 +307,8 @@
     }
 
     const n = pts.length;
-    let bestQuad = null;
-    let bestArea = -1;
+    let bestQuad = dpQuad;
+    let bestArea = dpQuad ? quadArea(dpQuad) : -1;
     for (let a = 0; a < n - 3; a++) {
       for (let b = a + 1; b < n - 2; b++) {
         for (let c = b + 1; c < n - 1; c++) {
@@ -583,9 +585,13 @@
     const n = w * h;
     const gray = new Float32Array(n);
     const paperScore = new Float32Array(n);
+    const rCh = new Float32Array(n);
+    const gCh = new Float32Array(n);
+    const bCh = new Float32Array(n);
 
     for (let i = 0, p = 0; p < n; i += 4, p++) {
       const r = data[i], g = data[i + 1], b = data[i + 2];
+      rCh[p] = r; gCh[p] = g; bCh[p] = b;
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
       const maxC = Math.max(r, g, b);
       const minC = Math.min(r, g, b);
@@ -603,7 +609,39 @@
     const paperClosed = morphFilter2D(morphFilter2D(paperScore, w, h, closeR, true), w, h, closeR, false);
     const paperSmooth = boxBlur2D(paperClosed, w, h, 2);
 
-    // Sobel gradients on smoothed closed grayscale
+    // Border-sampled desk color model + color-distance map (catches isoluminant / cream / colored paper!)
+    const borderR = [], borderG = [], borderB = [];
+    const bwStrip = Math.max(2, Math.round(Math.min(w, h) * 0.035));
+    for (let y = 0; y < h; y += 2) {
+      for (let x = 0; x < w; x += 2) {
+        if (x < bwStrip || x >= w - bwStrip || y < bwStrip || y >= h - bwStrip) {
+          const p = y * w + x;
+          borderR.push(rCh[p]); borderG.push(gCh[p]); borderB.push(bCh[p]);
+        }
+      }
+    }
+    borderR.sort((a, b) => a - b);
+    borderG.sort((a, b) => a - b);
+    borderB.sort((a, b) => a - b);
+    const midB = borderR.length >> 1;
+    const deskR = borderR[midB] || 128;
+    const deskG = borderG[midB] || 128;
+    const deskB = borderB[midB] || 128;
+
+    // Erase dark interior text in R/G/B via O(N) morph close so chromatic distance is flat across paper
+    const rSmooth = boxBlur2D(morphFilter2D(morphFilter2D(rCh, w, h, closeR, true), w, h, closeR, false), w, h, 2);
+    const gSmooth = boxBlur2D(morphFilter2D(morphFilter2D(gCh, w, h, closeR, true), w, h, closeR, false), w, h, 2);
+    const bSmooth = boxBlur2D(morphFilter2D(morphFilter2D(bCh, w, h, closeR, true), w, h, closeR, false), w, h, 2);
+
+    const bgDistSmooth = new Float32Array(n);
+    for (let p = 0; p < n; p++) {
+      const dr = rSmooth[p] - deskR;
+      const dg = gSmooth[p] - deskG;
+      const db = bSmooth[p] - deskB;
+      bgDistSmooth[p] = clamp(Math.sqrt(dr * dr + dg * dg + db * db) * 0.9, 0, 255);
+    }
+
+    // Multi-channel Sobel gradients (luminance + max chromatic gradient for isoluminant edges)
     const gx = new Float32Array(n);
     const gy = new Float32Array(n);
     const mag = new Float32Array(n);
@@ -612,18 +650,38 @@
     for (let y = 1; y < h - 1; y++) {
       for (let x = 1; x < w - 1; x++) {
         const idx = y * w + x;
-        const sx =
+        const lgx = (
           -graySmooth[idx - w - 1] + graySmooth[idx - w + 1] +
           -2 * graySmooth[idx - 1] + 2 * graySmooth[idx + 1] +
-          -graySmooth[idx + w - 1] + graySmooth[idx + w + 1];
-        const sy =
+          -graySmooth[idx + w - 1] + graySmooth[idx + w + 1]
+        ) * 0.25;
+        const lgy = (
           -graySmooth[idx - w - 1] - 2 * graySmooth[idx - w] - graySmooth[idx - w + 1] +
-           graySmooth[idx + w - 1] + 2 * graySmooth[idx + w] + graySmooth[idx + w + 1];
-        gx[idx] = sx * 0.25;
-        gy[idx] = sy * 0.25;
-        const m = Math.hypot(gx[idx], gy[idx]);
-        mag[idx] = m;
-        magSum += m;
+           graySmooth[idx + w - 1] + 2 * graySmooth[idx + w] + graySmooth[idx + w + 1]
+        ) * 0.25;
+        const dgx = (
+          -bgDistSmooth[idx - w - 1] + bgDistSmooth[idx - w + 1] +
+          -2 * bgDistSmooth[idx - 1] + 2 * bgDistSmooth[idx + 1] +
+          -bgDistSmooth[idx + w - 1] + bgDistSmooth[idx + w + 1]
+        ) * 0.25;
+        const dgy = (
+          -bgDistSmooth[idx - w - 1] - 2 * bgDistSmooth[idx - w] - bgDistSmooth[idx - w + 1] +
+           bgDistSmooth[idx + w - 1] + 2 * bgDistSmooth[idx + w] + bgDistSmooth[idx + w + 1]
+        ) * 0.25;
+
+        const lm = Math.hypot(lgx, lgy);
+        const dm = Math.hypot(dgx, dgy);
+        if (dm > lm * 1.15) {
+          gx[idx] = dgx;
+          gy[idx] = dgy;
+          mag[idx] = dm;
+          magSum += dm;
+        } else {
+          gx[idx] = lgx;
+          gy[idx] = lgy;
+          mag[idx] = lm;
+          magSum += lm;
+        }
       }
     }
 
@@ -632,11 +690,14 @@
     // ---- Cue 1: Paper-whiteness Otsu, Multi-threshold & Adaptive Local-Contrast Segmentation ----
     const otsuPaper = otsuThreshold(paperSmooth);
     const otsuGray = otsuThreshold(graySmooth);
+    const otsuBgDist = otsuThreshold(bgDistSmooth);
     const thresholds = [
       { map: paperSmooth, t: otsuPaper },
       { map: paperSmooth, t: clamp(otsuPaper - 22, 20, 235) },
       { map: paperSmooth, t: clamp(otsuPaper + 16, 20, 235) },
-      { map: graySmooth,  t: otsuGray }
+      { map: graySmooth,  t: otsuGray },
+      { map: bgDistSmooth, t: Math.max(22, otsuBgDist) },
+      { map: bgDistSmooth, t: clamp(otsuBgDist - 14, 18, 200) }
     ];
 
     for (const { map, t } of thresholds) {
@@ -706,7 +767,10 @@
     let bestScore = -1;
 
     for (const cand of candidates) {
-      const s = scoreQuad(cand, gx, gy, graySmooth, w, h);
+      const s = Math.max(
+        scoreQuad(cand, gx, gy, graySmooth, w, h),
+        scoreQuad(cand, gx, gy, bgDistSmooth, w, h) * 0.96
+      );
       if (s > bestScore) {
         bestScore = s;
         bestQuad = cand;
@@ -726,7 +790,10 @@
 
     // Sub-pixel edge snapping refinement
     const refined = refineQuadCorners(bestQuad, gx, gy, w, h);
-    const finalScore = scoreQuad(refined, gx, gy, graySmooth, w, h);
+    const finalScore = Math.max(
+      scoreQuad(refined, gx, gy, graySmooth, w, h),
+      scoreQuad(refined, gx, gy, bgDistSmooth, w, h) * 0.96
+    );
     const chosen = finalScore >= bestScore * 0.92 ? refined : bestQuad;
 
     return {

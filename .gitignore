@@ -12,6 +12,9 @@ android/local.properties
 keystore.properties
 KEYSTORE_BACKUP_INFO.txt
 
+# Local real-photo test samples (NEVER commit personal documents!)
+tools/samples/
+
 # OS / Temp
 .DS_Store
 Thumbs.db

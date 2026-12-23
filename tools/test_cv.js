@@ -58,7 +58,20 @@ function makeScene(w, h, quadNorm, opts = {}) {
         } else if (bgType === 'light_desk') {
           // Tricky: light beige desk close to paper brightness
           r = 168; g = 154; b = 136;
+        } else if (bgType === 'cool_gray') {
+          // Cool slate/blue desk mat nearly isoluminant with warm/cream paper
+          r = 148; g = 162; b = 186;
+        } else if (bgType === 'dark_cloth') {
+          r = 42; g = 46; b = 52;
         }
+      }
+
+      if (inside && opts.paperTint === 'cream') {
+        r = Math.min(255, r * 1.02); g = g * 0.94; b = b * 0.78;
+      } else if (inside && opts.paperTint === 'yellow_note') {
+        r = Math.min(255, r * 1.05); g = g * 0.96; b = b * 0.58;
+      } else if (inside && opts.paperTint === 'warm_dim') {
+        r = r * 0.85; g = g * 0.76; b = b * 0.62;
       }
 
       // Simulate finger holding middle of right edge
@@ -112,6 +125,31 @@ const cases = [
     name: 'Finger Holding Right Edge',
     truth: [{ x: 0.15, y: 0.15 }, { x: 0.82, y: 0.15 }, { x: 0.85, y: 0.85 }, { x: 0.15, y: 0.85 }],
     opts: { bgType: 'wood', finger: true }
+  },
+  {
+    name: 'Cream Paper on Cool Slate Mat (Chromatic Cue)',
+    truth: [{ x: 0.19, y: 0.14 }, { x: 0.81, y: 0.17 }, { x: 0.83, y: 0.86 }, { x: 0.16, y: 0.83 }],
+    opts: { bgType: 'cool_gray', paperTint: 'cream' }
+  },
+  {
+    name: 'Yellow Pad on Cool Gray Desk',
+    truth: [{ x: 0.21, y: 0.18 }, { x: 0.79, y: 0.15 }, { x: 0.82, y: 0.84 }, { x: 0.18, y: 0.86 }],
+    opts: { bgType: 'cool_gray', paperTint: 'yellow_note' }
+  },
+  {
+    name: 'Warm Dim Indoor Light on Dark Cloth',
+    truth: [{ x: 0.17, y: 0.13 }, { x: 0.84, y: 0.15 }, { x: 0.86, y: 0.87 }, { x: 0.14, y: 0.85 }],
+    opts: { bgType: 'dark_cloth', paperTint: 'warm_dim', shadow: true }
+  },
+  {
+    name: 'Rotated Narrow Receipt on Wood',
+    truth: [{ x: 0.30, y: 0.14 }, { x: 0.72, y: 0.20 }, { x: 0.66, y: 0.86 }, { x: 0.24, y: 0.80 }],
+    opts: { bgType: 'wood' }
+  },
+  {
+    name: 'Smaller Distant Page (25% Frame Area)',
+    truth: [{ x: 0.26, y: 0.24 }, { x: 0.74, y: 0.25 }, { x: 0.75, y: 0.76 }, { x: 0.25, y: 0.75 }],
+    opts: { bgType: 'cluttered' }
   }
 ];
 
