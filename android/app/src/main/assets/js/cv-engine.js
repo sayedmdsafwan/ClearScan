@@ -1309,7 +1309,7 @@
 
     const warped = warpPerspectiveRGBA(srcData, sw, sh, normCorners, maxOut);
     let data = straightenBowedBordersRGBA(warped.data, warped.width, warped.height);
-    if (options.flattenFolds !== false) {
+    if (options.flattenFolds === true) {
       data = flattenFoldsRGBA(data, warped.width, warped.height);
     }
 
@@ -1346,12 +1346,11 @@
   }
 
   /**
-   * Multi-scale Fold-Tracking Paper Illumination & Neutral White-Balance Estimator:
-   * - Area-averaged downsample (no text aliasing)
-   * - Tight crease-tracking Morphological Closing (hugs fold shadows closely)
-   * - Wide Morphological Max illumination + smooth wide per-channel WB (kills cool-blue corner shadows, zero stamp halos)
+   * Clean Flat-Field Illumination & Neutral White-Balance Estimator:
+   * Wide morphological dilation + smooth 2-pass blur tracks paper lighting & shadows
+   * without dipping into text, stamps, or logos (eliminates halos completely).
    */
-  function estimateStudioBackgroundRGBA(srcData, w, h, maxBgDim = 260) {
+  function estimateStudioBackgroundRGBA(srcData, w, h, maxBgDim = 220) {
     const scale = Math.min(1, maxBgDim / Math.max(w, h));
     const bw = Math.max(24, Math.round(w * scale));
     const bh = Math.max(24, Math.round(h * scale));
@@ -1389,20 +1388,13 @@
     }
 
     const minBg = Math.min(bw, bh);
-    const rCrease = Math.max(4, Math.round(minBg * 0.032));
-    const rWide = Math.max(12, Math.round(minBg * 0.105));
+    const rEnv = Math.max(8, Math.round(minBg * 0.075));
+    const rBlur = Math.max(6, Math.round(rEnv * 0.85));
 
-    const creaseCloseL = morphFilter2D(morphFilter2D(lumSmall, bw, bh, rCrease, true), bw, bh, rCrease, false);
-    const creaseBgL = boxBlur2D(
-      boxBlur2D(creaseCloseL, bw, bh, Math.max(2, Math.round(rCrease * 0.65))),
-      bw, bh, Math.max(2, Math.round(rCrease * 0.4))
-    );
-    const wideBgL = boxBlur2D(morphFilter2D(lumSmall, bw, bh, rWide, true), bw, bh, Math.max(6, Math.round(rWide * 0.75)));
-
-    const wideBlurR = Math.max(6, Math.round(rWide * 0.8));
-    const wideR = boxBlur2D(morphFilter2D(rSmall, bw, bh, rWide, true), bw, bh, wideBlurR);
-    const wideG = boxBlur2D(morphFilter2D(gSmall, bw, bh, rWide, true), bw, bh, wideBlurR);
-    const wideB = boxBlur2D(morphFilter2D(bSmall, bw, bh, rWide, true), bw, bh, wideBlurR);
+    const envL = boxBlur2D(boxBlur2D(morphFilter2D(lumSmall, bw, bh, rEnv, true), bw, bh, rBlur), bw, bh, Math.max(3, rBlur >> 1));
+    const envR = boxBlur2D(morphFilter2D(rSmall, bw, bh, rEnv, true), bw, bh, rBlur);
+    const envG = boxBlur2D(morphFilter2D(gSmall, bw, bh, rEnv, true), bw, bh, rBlur);
+    const envB = boxBlur2D(morphFilter2D(bSmall, bw, bh, rEnv, true), bw, bh, rBlur);
 
     const bgR = new Float32Array(bn);
     const bgG = new Float32Array(bn);
@@ -1410,15 +1402,13 @@
     const bgL = new Float32Array(bn);
 
     for (let i = 0; i < bn; i++) {
-      // Protect solid dark logos, gray table headers & pencil shading while tightly hugging paper fold shadows
-      const safeL = Math.max(creaseBgL[i], wideBgL[i] * 0.80);
-      const targetL = safeL * 0.76 + wideBgL[i] * 0.24;
+      const targetL = Math.max(38, envL[i]);
       bgL[i] = targetL;
 
-      const wL = Math.max(30, 0.299 * wideR[i] + 0.587 * wideG[i] + 0.114 * wideB[i]);
-      const ratioR = clamp(wideR[i] / wL, 0.86, 1.15);
-      const ratioG = clamp(wideG[i] / wL, 0.86, 1.15);
-      const ratioB = clamp(wideB[i] / wL, 0.86, 1.15);
+      const wL = Math.max(30, 0.299 * envR[i] + 0.587 * envG[i] + 0.114 * envB[i]);
+      const ratioR = clamp(envR[i] / wL, 0.85, 1.16);
+      const ratioG = clamp(envG[i] / wL, 0.85, 1.16);
+      const ratioB = clamp(envB[i] / wL, 0.85, 1.16);
 
       bgR[i] = targetL * ratioR;
       bgG[i] = targetL * ratioG;
@@ -1430,15 +1420,16 @@
 
   /**
    * Core RGBA filter processor (testable in Node & Browser!)
-   * filterType: 'magic' | 'soft' | 'bw' | 'gray' | 'original'
+   * Modes: 'magic' (default), 'lighten' (alias 'soft'), 'gray', 'bw' (Sauvola), 'original'
    */
   function applyFilterToRGBA(srcData, w, h, filterType = 'magic', brightness = 0, contrast = 0) {
+    const mode = filterType === 'soft' ? 'lighten' : filterType;
     const out = new Uint8ClampedArray(srcData);
     const n = w * h;
 
-    if (filterType === 'magic') {
-      // ==================== MAGIC PRO (CAMSCANNER-GRADE) ====================
-      const { bgR, bgG, bgB, bw, bh } = estimateStudioBackgroundRGBA(srcData, w, h, 260);
+    if (mode === 'magic') {
+      // ==================== MAGIC: FLAT-FIELD + LEVELS + MILD UNSHARP ====================
+      const { bgR, bgG, bgB, bw, bh } = estimateStudioBackgroundRGBA(srcData, w, h, 220);
 
       const normR = new Float32Array(n);
       const normG = new Float32Array(n);
@@ -1447,7 +1438,8 @@
 
       const scaleX = (bw - 1) / Math.max(1, w - 1);
       const scaleY = (bh - 1) / Math.max(1, h - 1);
-      const maxGain = 2.30;
+      const maxGain = 2.45;
+      const hist = new Uint32Array(256);
 
       for (let y = 0; y < h; y++) {
         const fy = y * scaleY;
@@ -1456,121 +1448,73 @@
           const i = p * 4;
           const fx = x * scaleX;
 
-          const lr = Math.max(48, sampleBilinear(bgR, bw, bh, fx, fy));
-          const lg = Math.max(48, sampleBilinear(bgG, bw, bh, fx, fy));
-          const lb = Math.max(48, sampleBilinear(bgB, bw, bh, fx, fy));
+          const lr = Math.max(42, sampleBilinear(bgR, bw, bh, fx, fy));
+          const lg = Math.max(42, sampleBilinear(bgG, bw, bh, fx, fy));
+          const lb = Math.max(42, sampleBilinear(bgB, bw, bh, fx, fy));
 
-          const r = clamp(srcData[i]     * Math.min(maxGain, 250 / lr), 0, 255);
-          const g = clamp(srcData[i + 1] * Math.min(maxGain, 250 / lg), 0, 255);
-          const b = clamp(srcData[i + 2] * Math.min(maxGain, 250 / lb), 0, 255);
+          const r = clamp(srcData[i]     * Math.min(maxGain, 252 / lr), 0, 255);
+          const g = clamp(srcData[i + 1] * Math.min(maxGain, 252 / lg), 0, 255);
+          const b = clamp(srcData[i + 2] * Math.min(maxGain, 252 / lb), 0, 255);
 
           normR[p] = r; normG[p] = g; normB[p] = b;
-          normL[p] = 0.299 * r + 0.587 * g + 0.114 * b;
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          normL[p] = lum;
+          hist[clamp(Math.round(lum))]++;
         }
       }
 
-      // Fast Half-Res Local Paper Reference (isolates text/glare/watermark ink vs broad fold creases)
-      const hw = Math.max(24, (w + 1) >> 1);
-      const hh = Math.max(24, (h + 1) >> 1);
-      const halfL = new Float32Array(hw * hh);
-      for (let y = 0; y < hh; y++) {
-        const sy = Math.min(h - 1, y << 1);
-        for (let x = 0; x < hw; x++) {
-          const sx = Math.min(w - 1, x << 1);
-          halfL[y * hw + x] = normL[sy * w + sx];
-        }
-      }
-      const textR = Math.max(3, Math.round(Math.min(hw, hh) * 0.011));
-      const halfClose = morphFilter2D(morphFilter2D(halfL, hw, hh, textR, true), hw, hh, textR, false);
-      const halfPaper = boxBlur2D(halfClose, hw, hh, Math.max(2, Math.round(textR * 0.5)));
-
-      const smoothL = boxBlur2D(normL, w, h, 2);
-
-      // 1st-percentile ink black floor
-      const hist = new Uint32Array(256);
-      for (let p = 0; p < n; p++) hist[clamp(Math.round(normL[p]))]++;
-      let acc = 0, p01 = 20;
+      // Dynamic black point (1st percentile) & paper white point for clean, consistent levels
+      let acc = 0, p01 = 24;
       for (let v = 0; v < 256; v++) {
         acc += hist[v];
         if (acc >= n * 0.01) { p01 = v; break; }
       }
-      const blackFloor = clamp(p01 * 0.65, 16, 52);
+      const blackPt = clamp(p01 * 0.72, 14, 48);
+      const whitePt = 236;
+      const invSpan = 1 / Math.max(40, whitePt - blackPt);
 
-      const hScaleX = (hw - 1) / Math.max(1, w - 1);
-      const hScaleY = (hh - 1) / Math.max(1, h - 1);
+      for (let p = 0; p < n; p++) {
+        const i = p * 4;
+        const r0 = normR[p], g0 = normG[p], b0 = normB[p], l0 = normL[p];
 
-      for (let y = 0; y < h; y++) {
-        const fy = y * hScaleY;
-        for (let x = 0; x < w; x++) {
-          const p = y * w + x;
-          const i = p * 4;
-          const r0 = normR[p], g0 = normG[p], b0 = normB[p];
-          const l0 = normL[p];
-          const sl = smoothL[p];
-          const lp = Math.max(125, sampleBilinear(halfPaper, hw, hh, x * hScaleX, fy));
+        const maxC = Math.max(r0, g0, b0);
+        const minC = Math.min(r0, g0, b0);
+        const chroma = maxC - minC;
+        const relSat = maxC > 12 ? chroma / maxC : 0;
+        const isColoredInk = relSat > 0.16 && chroma > 18;
 
-          const localRatio = clamp(l0 / lp, 0, 1.05);
-          const globalRatio = clamp((l0 - blackFloor) / (248 - blackFloor), 0, 1);
-          const strokeDip = Math.max(0, sl - l0);
+        // Smooth levels + gentle gamma (preserves pencil marks, pulls ink deep black, paper pure white)
+        const t = clamp((l0 - blackPt) * invSpan, 0, 1);
+        const targetL = Math.pow(t, 1.32) * 255;
 
-          const maxC = Math.max(r0, g0, b0);
-          const minC = Math.min(r0, g0, b0);
-          const chroma = maxC - minC;
-          const relSat = maxC > 15 ? chroma / maxC : 0;
-          const isColoredInk = relSat > 0.16 && chroma > 20;
+        const lumScale = l0 > 3 ? (targetL / l0) : 0;
+        let r = r0 * lumScale;
+        let g = g0 * lumScale;
+        let b = b0 * lumScale;
 
-          let targetL;
-          if (!isColoredInk && localRatio >= 0.895 && l0 >= 202 && strokeDip < 6) {
-            // Silky-clean paper & shallow wrinkle suppression (never washes out gray headers or pencil patches!)
-            const cleanBase = sl * 0.65 + l0 * 0.35;
-            const paperWhite = 0.75 * 253 + 0.25 * Math.min(254, cleanBase * 1.04);
-            const u = clamp((localRatio - 0.895) / 0.055, 0, 1) * clamp((l0 - 202) / 18, 0, 1);
-            const smoothU = u * u * (3 - 2 * u);
-            const edgeSide = Math.min(cleanBase, Math.pow(localRatio, 1.45) * 250);
-            targetL = edgeSide * (1 - smoothU) + paperWhite * smoothU;
-          } else if (!isColoredInk && localRatio >= 0.81 && localRatio < 0.895 && strokeDip < 5.5 && l0 > 188) {
-            // Broad paper fold valley -> lift gently instead of darkening
-            const lift = l0 + (247 - l0) * 0.56;
-            const tStroke = clamp(strokeDip / 5.5, 0, 1);
-            const textVal = Math.pow(clamp((localRatio - 0.10) / 0.84, 0, 1), 1.62) * 244;
-            targetL = lift * (1 - tStroke) + textVal * tStroke;
-          } else if (!isColoredInk && localRatio >= 0.895 && l0 < 202) {
-            // Uniform medium-gray area (shaded table header, pencil drawing, or photo midtone) -> preserve tone cleanly!
-            targetL = Math.pow(globalRatio, 1.15) * 246;
-          } else {
-            // Crisp printed text, faint glare text, watermarks, signatures & colored stamps
-            const localEnhanced = Math.pow(clamp((localRatio - 0.10) / 0.84, 0, 1), 1.62) * 244;
-            const globalEnhanced = Math.pow(globalRatio, 1.42) * 246;
-            targetL = Math.min(localEnhanced, globalEnhanced * 1.04);
-          }
-
-          const lumScale = l0 > 4 ? (targetL / l0) : 0;
-          let r = r0 * lumScale;
-          let g = g0 * lumScale;
-          let b = b0 * lumScale;
-
-          if (isColoredInk) {
-            const boostW = clamp((relSat - 0.16) / 0.22, 0, 1);
-            const sat = 1 + 0.38 * boostW;
-            const avg = (r + g + b) / 3;
-            r = avg + (r - avg) * sat;
-            g = avg + (g - avg) * sat;
-            b = avg + (b - avg) * sat;
-          } else if (targetL > 205 && relSat < 0.15) {
-            const desatW = clamp((targetL - 205) / 38, 0, 1) * clamp((0.15 - relSat) / 0.10, 0, 1) * 0.84;
-            r = r + (targetL - r) * desatW;
-            g = g + (targetL - g) * desatW;
-            b = b + (targetL - b) * desatW;
-          }
-
-          out[i] = clamp(r);
-          out[i + 1] = clamp(g);
-          out[i + 2] = clamp(b);
-          out[i + 3] = 255;
+        if (isColoredInk) {
+          // Keep stamps, signatures & colored pens vibrant
+          const boostW = clamp((relSat - 0.16) / 0.24, 0, 1);
+          const sat = 1 + 0.34 * boostW;
+          const avg = (r + g + b) / 3;
+          r = avg + (r - avg) * sat;
+          g = avg + (g - avg) * sat;
+          b = avg + (b - avg) * sat;
+        } else if (targetL > 224 && relSat < 0.14) {
+          // Neutralize subtle color cast on bright paper
+          const wDesat = clamp((targetL - 224) / 26, 0, 1) * 0.85;
+          r = r + (targetL - r) * wDesat;
+          g = g + (targetL - g) * wDesat;
+          b = b + (targetL - b) * wDesat;
         }
+
+        out[i] = clamp(r);
+        out[i + 1] = clamp(g);
+        out[i + 2] = clamp(b);
+        out[i + 3] = 255;
       }
 
-      // Ink-Only Edge-Gated Luminance Unsharp Mask (laser-sharp letters, spotless silky white paper)
+      // Mild edge-safe luminance unsharp mask (crisp text, zero halos on white paper)
       if (w >= 120 && h >= 120) {
         const lumOut = new Float32Array(n);
         for (let p = 0; p < n; p++) {
@@ -1580,106 +1524,126 @@
         const blur1 = boxBlur2D(lumOut, w, h, 1);
         for (let p = 0; p < n; p++) {
           const l = lumOut[p];
-          if (l >= 238) continue;
-          const d1 = l - blur1[p];
-          const thresh = l < 185 ? 5.0 : 8.5;
-          if (Math.abs(d1) <= thresh) continue;
-          const hiAtten = l > 200 ? clamp((238 - l) / 38, 0, 1) : 1;
-          const shift = d1 * 0.92 * hiAtten;
+          if (l >= 242) continue;
+          const diff = l - blur1[p];
+          if (Math.abs(diff) <= 4.5) continue;
+          const atten = l > 210 ? clamp((242 - l) / 32, 0, 1) : 1;
+          const shift = diff * 0.68 * atten;
           const i = p * 4;
           out[i]     = clamp(out[i] + shift);
           out[i + 1] = clamp(out[i + 1] + shift);
           out[i + 2] = clamp(out[i + 2] + shift);
         }
       }
-    } else if (filterType === 'soft') {
-      // ==================== SOFT / PHOTO-SAFE NATURAL DOCUMENT ====================
+    } else if (mode === 'lighten') {
+      // ==================== LIGHTEN: GENTLE SHADOW LIFT & NATURAL BRIGHTNESS ====================
       const { bgR, bgG, bgB, bw, bh } = estimateStudioBackgroundRGBA(srcData, w, h, 200);
       const scaleX = (bw - 1) / Math.max(1, w - 1);
       const scaleY = (bh - 1) / Math.max(1, h - 1);
-      const maxGain = 1.65;
+      const maxGain = 1.80;
 
       for (let y = 0; y < h; y++) {
         const fy = y * scaleY;
         for (let x = 0; x < w; x++) {
           const i = (y * w + x) * 4;
           const fx = x * scaleX;
-          const lr = Math.max(55, sampleBilinear(bgR, bw, bh, fx, fy));
-          const lg = Math.max(55, sampleBilinear(bgG, bw, bh, fx, fy));
-          const lb = Math.max(55, sampleBilinear(bgB, bw, bh, fx, fy));
+          const lr = Math.max(50, sampleBilinear(bgR, bw, bh, fx, fy));
+          const lg = Math.max(50, sampleBilinear(bgG, bw, bh, fx, fy));
+          const lb = Math.max(50, sampleBilinear(bgB, bw, bh, fx, fy));
 
-          // Gentle 65% shadow lift so photos & skin tones stay 100% natural
-          const gr = 1 + (Math.min(maxGain, 244 / lr) - 1) * 0.72;
-          const gg = 1 + (Math.min(maxGain, 244 / lg) - 1) * 0.72;
-          const gb = 1 + (Math.min(maxGain, 244 / lb) - 1) * 0.72;
+          const gr = 1 + (Math.min(maxGain, 248 / lr) - 1) * 0.78;
+          const gg = 1 + (Math.min(maxGain, 248 / lg) - 1) * 0.78;
+          const gb = 1 + (Math.min(maxGain, 248 / lb) - 1) * 0.78;
 
           let r = clamp(srcData[i] * gr, 0, 255);
           let g = clamp(srcData[i + 1] * gg, 0, 255);
           let b = clamp(srcData[i + 2] * gb, 0, 255);
 
-          // Gentle midtone crispness
-          r = clamp(Math.pow(r / 255, 1.08) * 255);
-          g = clamp(Math.pow(g / 255, 1.08) * 255);
-          b = clamp(Math.pow(b / 255, 1.08) * 255);
+          // Subtle lift for readable, photo-safe tone
+          r = clamp(Math.pow(r / 255, 0.94) * 255);
+          g = clamp(Math.pow(g / 255, 0.94) * 255);
+          b = clamp(Math.pow(b / 255, 0.94) * 255);
 
           out[i] = r; out[i + 1] = g; out[i + 2] = b; out[i + 3] = 255;
         }
       }
-    } else if (filterType === 'bw') {
-      // ==================== FOLD-CORRECTED ANTI-ALIASED CLEAR B&W ====================
-      const { bgL, bw, bh } = estimateStudioBackgroundRGBA(srcData, w, h, 240);
+    } else if (mode === 'bw') {
+      // ==================== B&W: TRUE SAUVOLA ADAPTIVE THRESHOLDING ====================
+      const { bgL, bw, bh } = estimateStudioBackgroundRGBA(srcData, w, h, 220);
       const scaleX = (bw - 1) / Math.max(1, w - 1);
       const scaleY = (bh - 1) / Math.max(1, h - 1);
 
       const gray = new Float32Array(n);
-      const integral = new Float64Array((w + 1) * (h + 1));
+      const stride = w + 1;
+      const intSum = new Float64Array(stride * (h + 1));
+      const intSq = new Float64Array(stride * (h + 1));
 
       for (let y = 0; y < h; y++) {
         let rowSum = 0;
+        let rowSq = 0;
         const fy = y * scaleY;
+        const curRow = (y + 1) * stride;
+        const prevRow = y * stride;
         for (let x = 0; x < w; x++) {
           const p = y * w + x;
           const i = p * 4;
           const rawLum = 0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2];
-          const bL = Math.max(48, sampleBilinear(bgL, bw, bh, x * scaleX, fy));
-          const lum = clamp(rawLum * Math.min(2.3, 250 / bL), 0, 255);
+          const bL = Math.max(44, sampleBilinear(bgL, bw, bh, x * scaleX, fy));
+          const lum = clamp(rawLum * Math.min(2.35, 252 / bL), 0, 255);
           gray[p] = lum;
           rowSum += lum;
-          integral[(y + 1) * (w + 1) + (x + 1)] = integral[y * (w + 1) + (x + 1)] + rowSum;
+          rowSq += lum * lum;
+          intSum[curRow + x + 1] = intSum[prevRow + x + 1] + rowSum;
+          intSq[curRow + x + 1] = intSq[prevRow + x + 1] + rowSq;
         }
       }
 
-      const radius = Math.max(10, Math.round(Math.min(w, h) * 0.025));
+      const radius = Math.max(14, Math.round(Math.min(w, h) * 0.035));
+      const kSauvola = 0.22;
+      const R = 128;
+
       for (let y = 0; y < h; y++) {
         const y1 = Math.max(0, y - radius);
         const y2 = Math.min(h - 1, y + radius);
+        const r1 = y1 * stride;
+        const r2 = (y2 + 1) * stride;
         for (let x = 0; x < w; x++) {
           const x1 = Math.max(0, x - radius);
           const x2 = Math.min(w - 1, x + radius);
           const count = (x2 - x1 + 1) * (y2 - y1 + 1);
-          const localMean = (
-            integral[(y2 + 1) * (w + 1) + (x2 + 1)] -
-            integral[y1 * (w + 1) + (x2 + 1)] -
-            integral[(y2 + 1) * (w + 1) + x1] +
-            integral[y1 * (w + 1) + x1]
-          ) / count;
 
-          const ratio = gray[y * w + x] / Math.max(30, localMean);
+          const sum = intSum[r2 + x2 + 1] - intSum[r1 + x2 + 1] - intSum[r2 + x1] + intSum[r1 + x1];
+          const sumSq = intSq[r2 + x2 + 1] - intSq[r1 + x2 + 1] - intSq[r2 + x1] + intSq[r1 + x1];
+          const mean = sum / count;
+          const std = Math.sqrt(Math.max(0, sumSq / count - mean * mean));
+
+          // Sauvola threshold with flat-field solid-ink protection (prevents hollow bold headers/logos)
+          const rawThresh = mean * (1 + kSauvola * (std / R - 1));
+          const thresh = mean < 175 ? Math.max(rawThresh, 145) : rawThresh;
+          const lum = gray[y * w + x];
+
           let val;
-          if (ratio <= 0.72) val = 10;
-          else if (ratio >= 0.91) val = 255;
-          else {
-            const t = (ratio - 0.72) / 0.19;
-            val = Math.round(10 + 245 * (t * t * (3 - 2 * t)));
+          if (std < 5.5 && lum > 185) {
+            // Blank uniform paper stays pure spotless white
+            val = 255;
+          } else {
+            // Crisp anti-aliased transition around Sauvola threshold
+            const delta = lum - thresh;
+            if (delta <= -10) val = 8;
+            else if (delta >= 10) val = 255;
+            else {
+              const u = (delta + 10) / 20;
+              val = Math.round(8 + 247 * (u * u * (3 - 2 * u)));
+            }
           }
           const idx = (y * w + x) * 4;
           out[idx] = out[idx + 1] = out[idx + 2] = val;
           out[idx + 3] = 255;
         }
       }
-    } else if (filterType === 'gray') {
-      // ==================== MULTI-SCALE SHADOW-CORRECTED STUDIO GRAY ====================
-      const { bgL, bw, bh } = estimateStudioBackgroundRGBA(srcData, w, h, 240);
+    } else if (mode === 'gray') {
+      // ==================== GRAY: FLAT-FIELD MONOCHROME + LEVELS + MILD UNSHARP ====================
+      const { bgL, bw, bh } = estimateStudioBackgroundRGBA(srcData, w, h, 220);
       const scaleX = (bw - 1) / Math.max(1, w - 1);
       const scaleY = (bh - 1) / Math.max(1, h - 1);
       const grayBuf = new Float32Array(n);
@@ -1689,11 +1653,10 @@
         for (let x = 0; x < w; x++) {
           const p = y * w + x;
           const idx = p * 4;
-          const bLum = Math.max(48, sampleBilinear(bgL, bw, bh, x * scaleX, fy));
+          const bLum = Math.max(44, sampleBilinear(bgL, bw, bh, x * scaleX, fy));
           const lum = 0.299 * srcData[idx] + 0.587 * srcData[idx + 1] + 0.114 * srcData[idx + 2];
-          let v = clamp(lum * Math.min(2.2, 248 / bLum), 0, 255);
-          // Crisp monochrome S-curve
-          v = clamp(Math.pow(clamp((v - 18) / 224, 0, 1), 1.32) * 255);
+          let v = clamp(lum * Math.min(2.35, 250 / bLum), 0, 255);
+          v = clamp(Math.pow(clamp((v - 18) / 220, 0, 1), 1.24) * 255);
           grayBuf[p] = v;
           out[idx] = out[idx + 1] = out[idx + 2] = v;
           out[idx + 3] = 255;
@@ -1703,10 +1666,10 @@
         const blur1 = boxBlur2D(grayBuf, w, h, 1);
         for (let p = 0; p < n; p++) {
           const l = grayBuf[p];
-          if (l >= 238) continue;
-          const d1 = l - blur1[p];
-          if (Math.abs(d1) <= 6) continue;
-          const v = clamp(l + d1 * 0.72);
+          if (l >= 240) continue;
+          const diff = l - blur1[p];
+          if (Math.abs(diff) <= 5) continue;
+          const v = clamp(l + diff * 0.62);
           const idx = p * 4;
           out[idx] = out[idx + 1] = out[idx + 2] = v;
         }

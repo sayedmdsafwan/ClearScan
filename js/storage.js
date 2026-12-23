@@ -305,10 +305,10 @@
         order: order,
         corners: page.corners.map((p) => ({ x: p.x, y: p.y })),
         rotation: ((page.rotation || 0) % 360 + 360) % 360,
-        filter: page.filter,
+        filter: page.filter === 'soft' ? 'lighten' : page.filter,
         brightness: page.brightness,
         contrast: page.contrast,
-        flattenFolds: page.flattenFolds !== false,
+        flattenFolds: page.flattenFolds === true,
         rawBlob,
         finalBlob,
         thumbBlob,
@@ -379,10 +379,10 @@
             thumbDataUrl,
             corners: rec.corners,
             rotation: ((rec.rotation || 0) % 360 + 360) % 360,
-            filter: rec.filter || 'magic',
+            filter: rec.filter === 'soft' ? 'lighten' : (rec.filter || 'magic'),
             brightness: rec.brightness || 0,
             contrast: rec.contrast || 0,
-            flattenFolds: rec.flattenFolds !== false
+            flattenFolds: rec.flattenFolds === true
           });
         } catch (_) {
           // Skip corrupted record gracefully

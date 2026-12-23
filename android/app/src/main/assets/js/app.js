@@ -15,9 +15,10 @@
 
   const FILTER_LABELS = {
     magic: 'Magic',
-    soft: 'Soft',
-    bw: 'Clear B&W',
+    lighten: 'Lighten',
+    soft: 'Lighten',
     gray: 'Gray',
+    bw: 'B&W',
     original: 'Original'
   };
 
@@ -39,7 +40,7 @@
     currentFilter: 'magic',
     currentBrightness: 0,
     currentContrast: 0,
-    currentFlattenFolds: true,
+    currentFlattenFolds: false,
     isComparing: false,
     cameraStream: null,
     cameraTrack: null,
@@ -1410,6 +1411,127 @@
     processNextInQueue();
   });
 
+  // ==================== FULL-RES PROCESSING WORKER (OFF-MAIN-THREAD WARP & FILTER) ====================
+  const procWorkerPool = {
+    worker: null,
+    nextId: 1,
+    pending: new Map()
+  };
+
+  function getProcessWorker() {
+    if (procWorkerPool.worker) return procWorkerPool.worker;
+    if (typeof Worker === 'undefined') return null;
+    try {
+      const w = new Worker('./js/process-worker.js');
+      w.onmessage = (e) => {
+        const msg = e.data;
+        if (!msg || !msg.id) return;
+        const entry = procWorkerPool.pending.get(msg.id);
+        if (!entry) return;
+        procWorkerPool.pending.delete(msg.id);
+        if (msg.ok) entry.resolve(msg);
+        else entry.reject(new Error(msg.error || 'Worker error'));
+      };
+      w.onerror = () => {
+        procWorkerPool.pending.forEach((entry) => entry.reject(new Error('Worker crashed')));
+        procWorkerPool.pending.clear();
+        w.terminate();
+        procWorkerPool.worker = null;
+      };
+      procWorkerPool.worker = w;
+      return w;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function rgbaBufferToCanvas(buffer, width, height) {
+    const out = document.createElement('canvas');
+    out.width = width;
+    out.height = height;
+    const ctx = out.getContext('2d');
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(buffer), width, height), 0, 0);
+    return out;
+  }
+
+  async function warpInWorker(sourceCanvas, corners, maxOut = MAX_WARP_SIDE, flattenFolds = false) {
+    const worker = getProcessWorker();
+    if (!worker) {
+      return CVEngine.warpPerspective(sourceCanvas, corners, maxOut, { flattenFolds });
+    }
+    try {
+      const sw = sourceCanvas.width;
+      const sh = sourceCanvas.height;
+      const imgData = sourceCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, sw, sh);
+      const buf = imgData.data.buffer;
+      const id = procWorkerPool.nextId++;
+      const res = await new Promise((resolve, reject) => {
+        procWorkerPool.pending.set(id, { resolve, reject });
+        worker.postMessage(
+          { type: 'warp', id, width: sw, height: sh, corners, maxOut, flattenFolds, buffer: buf },
+          [buf]
+        );
+      });
+      return rgbaBufferToCanvas(res.buffer, res.width, res.height);
+    } catch (_) {
+      return CVEngine.warpPerspective(sourceCanvas, corners, maxOut, { flattenFolds });
+    }
+  }
+
+  async function filterInWorker(sourceCanvas, filter, brightness = 0, contrast = 0) {
+    const worker = getProcessWorker();
+    if (!worker) {
+      return CVEngine.applyFilter(sourceCanvas, filter, brightness, contrast);
+    }
+    try {
+      const w = sourceCanvas.width;
+      const h = sourceCanvas.height;
+      const imgData = sourceCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h);
+      const buf = imgData.data.buffer;
+      const id = procWorkerPool.nextId++;
+      const res = await new Promise((resolve, reject) => {
+        procWorkerPool.pending.set(id, { resolve, reject });
+        worker.postMessage(
+          { type: 'filter', id, width: w, height: h, filter, brightness, contrast, buffer: buf },
+          [buf]
+        );
+      });
+      return rgbaBufferToCanvas(res.buffer, res.width, res.height);
+    } catch (_) {
+      return CVEngine.applyFilter(sourceCanvas, filter, brightness, contrast);
+    }
+  }
+
+  async function warpAndFilterInWorker(sourceCanvas, corners, maxOut, flattenFolds, filter, brightness = 0, contrast = 0) {
+    const worker = getProcessWorker();
+    if (!worker) {
+      const warped = CVEngine.warpPerspective(sourceCanvas, corners, maxOut, { flattenFolds });
+      const finalC = CVEngine.applyFilter(warped, filter, brightness, contrast);
+      releaseCanvas(warped);
+      return finalC;
+    }
+    try {
+      const sw = sourceCanvas.width;
+      const sh = sourceCanvas.height;
+      const imgData = sourceCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, sw, sh);
+      const buf = imgData.data.buffer;
+      const id = procWorkerPool.nextId++;
+      const res = await new Promise((resolve, reject) => {
+        procWorkerPool.pending.set(id, { resolve, reject });
+        worker.postMessage(
+          { type: 'warpAndFilter', id, width: sw, height: sh, corners, maxOut, flattenFolds, filter, brightness, contrast, buffer: buf },
+          [buf]
+        );
+      });
+      return rgbaBufferToCanvas(res.buffer, res.width, res.height);
+    } catch (_) {
+      const warped = CVEngine.warpPerspective(sourceCanvas, corners, maxOut, { flattenFolds });
+      const finalC = CVEngine.applyFilter(warped, filter, brightness, contrast);
+      releaseCanvas(warped);
+      return finalC;
+    }
+  }
+
   // ==================== QUEUE & EDIT FLOW (RAW-FIRST, NON-DESTRUCTIVE) ====================
   async function processNextInQueue() {
     releaseEditorCanvases(true);
@@ -1442,7 +1564,7 @@
       state.currentFilter = 'magic';
       state.currentBrightness = 0;
       state.currentContrast = 0;
-      state.currentFlattenFolds = true;
+      state.currentFlattenFolds = false;
       openCropView();
     } catch (_) {
       showToast('Could not open photo');
@@ -1470,10 +1592,10 @@
       rebuildRotatedRawCanvas();
       state.currentCorners = page.corners.map((p) => ({ ...p }));
       state.currentDetected = true;
-      state.currentFilter = page.filter;
+      state.currentFilter = page.filter === 'soft' ? 'lighten' : page.filter;
       state.currentBrightness = page.brightness;
       state.currentContrast = page.contrast;
-      state.currentFlattenFolds = page.flattenFolds !== false;
+      state.currentFlattenFolds = page.flattenFolds === true;
       openCropView();
     } catch (_) {
       releaseEditorCanvases(true);
@@ -1792,14 +1914,13 @@
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
-      let baseRaw = null, rawC = null, warped = null, finalC = null;
+      let baseRaw = null, rawC = null, finalC = null;
       try {
         const decoded = await blobToCanvasWithMeta(item.rawBlob, MAX_RAW_SIDE);
         baseRaw = decoded.canvas;
         rawC = item.rotation ? CVEngine.rotateCanvas(baseRaw, item.rotation) : baseRaw;
         const corners = item.corners || CVEngine.detectDocumentCorners(rawC).corners;
-        warped = CVEngine.warpPerspective(rawC, corners, MAX_WARP_SIDE, { flattenFolds: true });
-        finalC = CVEngine.applyFilter(warped, 'magic', 0, 0);
+        finalC = await warpAndFilterInWorker(rawC, corners, MAX_WARP_SIDE, false, 'magic', 0, 0);
 
         const [finalBlob, thumbBlob] = await Promise.all([
           canvasToJpgBlob(finalC, 0.92),
@@ -1816,7 +1937,7 @@
           filter: 'magic',
           brightness: 0,
           contrast: 0,
-          flattenFolds: true
+          flattenFolds: false
         };
         if (!window.ClearScanStore) {
           pageObj._fallbackRawBlob = item.rawBlob;
@@ -1833,7 +1954,6 @@
         // Skip broken item gracefully
       } finally {
         releaseCanvas(finalC);
-        releaseCanvas(warped);
         if (rawC && rawC !== baseRaw) releaseCanvas(rawC);
         releaseCanvas(baseRaw);
       }
@@ -1864,35 +1984,33 @@
     drawCropOverlay();
   });
 
-  function warpCurrentForFilter() {
+  async function warpCurrentForFilter() {
     if (state.currentPreviewCanvas && state.currentPreviewCanvas !== state.currentWarpedCanvas) {
       releaseCanvas(state.currentPreviewCanvas);
     }
     releaseCanvas(state.currentWarpedCanvas);
-    state.currentWarpedCanvas = CVEngine.warpPerspective(
+    state.currentWarpedCanvas = await warpInWorker(
       state.currentRawCanvas,
       state.currentCorners,
       MAX_WARP_SIDE,
-      { flattenFolds: state.currentFlattenFolds }
+      state.currentFlattenFolds
     );
     state.currentPreviewCanvas = makeDownscaledCopy(state.currentWarpedCanvas, 780);
   }
 
-  $('btn-crop-apply').addEventListener('click', () => {
-    showToast('Flattening & enhancing…');
-    setTimeout(() => {
-      warpCurrentForFilter();
-      openFilterView();
-    }, 16);
+  $('btn-crop-apply').addEventListener('click', async () => {
+    showToast('Processing scan…');
+    await warpCurrentForFilter();
+    openFilterView();
   });
 
-  // ==================== STUDIO FILTER VIEW (LIVE THUMBNAILS + 60FPS PREVIEW) ====================
+  // ==================== STUDIO FILTER VIEW (LIVE THUMBNAILS + WORKER FULL-RES) ====================
   const filterCanvas = $('filter-canvas');
   let filterRaf = null;
 
   function renderFilterThumbnails() {
     const tiny = makeDownscaledCopy(state.currentPreviewCanvas, 110);
-    ['magic', 'soft', 'bw', 'gray', 'original'].forEach((type) => {
+    ['magic', 'lighten', 'gray', 'bw', 'original'].forEach((type) => {
       const thumbEl = document.querySelector(`canvas.filter-thumb[data-thumb="${type}"]`);
       if (!thumbEl) return;
       const rendered = CVEngine.applyFilter(tiny, type, 0, 0);
@@ -1915,6 +2033,10 @@
     $('filter-save-label').textContent = state.pendingQueue.length > 0
       ? `Save & Next (${state.pendingQueue.length} left)`
       : (state.editingIndex >= 0 ? 'Update Page' : 'Save Page');
+
+    // Show "Apply All" when document already has other pages
+    const otherPagesCount = state.editingIndex >= 0 ? state.pages.length - 1 : state.pages.length;
+    $('btn-filter-apply-all').classList.toggle('hidden', otherPagesCount <= 0);
 
     document.querySelectorAll('#filter-presets .filter-card').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.filter === state.currentFilter);
@@ -1967,16 +2089,14 @@
     runFilterPreview();
   });
 
-  $('btn-filter-flatten').addEventListener('click', () => {
+  $('btn-filter-flatten').addEventListener('click', async () => {
     state.currentFlattenFolds = !state.currentFlattenFolds;
     $('btn-filter-flatten').classList.toggle('active', state.currentFlattenFolds);
     $('filter-processing').classList.remove('hidden');
-    setTimeout(() => {
-      warpCurrentForFilter();
-      renderFilterThumbnails();
-      runFilterPreview();
-      showToast(state.currentFlattenFolds ? 'Fold flattening ON' : 'Fold flattening OFF');
-    }, 16);
+    await warpCurrentForFilter();
+    renderFilterThumbnails();
+    runFilterPreview();
+    showToast(state.currentFlattenFolds ? 'Fold flattening ON' : 'Fold flattening OFF');
   });
 
   $('btn-filter-compare').addEventListener('click', () => {
@@ -1985,27 +2105,25 @@
     runFilterPreview();
   });
 
-  $('btn-filter-rotate').addEventListener('click', () => {
+  $('btn-filter-rotate').addEventListener('click', async () => {
     // Rotate non-destructively from raw (update rotation + corners, re-warp directly from raw)
     $('filter-processing').classList.remove('hidden');
-    setTimeout(() => {
-      state.currentRotation = (state.currentRotation + 90) % 360;
-      state.currentCorners = rotateCornersCW(state.currentCorners);
-      rebuildRotatedRawCanvas();
-      warpCurrentForFilter();
-      renderFilterThumbnails();
-      runFilterPreview();
-    }, 16);
+    state.currentRotation = (state.currentRotation + 90) % 360;
+    state.currentCorners = rotateCornersCW(state.currentCorners);
+    rebuildRotatedRawCanvas();
+    await warpCurrentForFilter();
+    renderFilterThumbnails();
+    runFilterPreview();
   });
 
   $('btn-filter-back').addEventListener('click', () => openCropView());
 
-  $('btn-filter-save').addEventListener('click', async () => {
+  async function saveCurrentFilterPage() {
+    $('filter-processing').textContent = 'Enhancing…';
     $('filter-processing').classList.remove('hidden');
-    await new Promise((r) => setTimeout(r, 16));
 
-    // Render crisp full-resolution output directly from raw-derived warped canvas
-    const finalHighRes = CVEngine.applyFilter(
+    // Render crisp full-resolution output off-main-thread from raw-derived warped canvas
+    const finalHighRes = await filterInWorker(
       state.currentWarpedCanvas,
       state.currentFilter,
       state.currentBrightness,
@@ -2042,19 +2160,86 @@
     if (state.editingIndex >= 0) {
       saveOrder = state.editingIndex;
       state.pages[state.editingIndex] = pageObj;
-      showToast('Page updated & saved');
     } else {
       saveOrder = state.pages.length;
       state.pages.push(pageObj);
-      showToast(`Page ${state.pages.length} added to PDF`);
     }
 
     if (window.ClearScanStore) {
       await ClearScanStore.savePage(doc.id, { ...pageObj, rawBlob, finalBlob, thumbBlob }, saveOrder);
     }
     await syncActiveDocMeta(saveOrder === 0 ? (thumbBlob || finalBlob) : null);
+    return { doc, savedIndex: saveOrder };
+  }
 
+  $('btn-filter-save').addEventListener('click', async () => {
+    const wasEdit = state.editingIndex >= 0;
+    await saveCurrentFilterPage();
+    showToast(wasEdit ? 'Page updated & saved' : `Page ${state.pages.length} added to PDF`);
     $('filter-processing').classList.add('hidden');
+    await processNextInQueue();
+  });
+
+  $('btn-filter-apply-all').addEventListener('click', async () => {
+    const targetFilter = state.currentFilter;
+    const targetBrightness = state.currentBrightness;
+    const targetContrast = state.currentContrast;
+    const targetFlatten = state.currentFlattenFolds;
+
+    const { doc, savedIndex } = await saveCurrentFilterPage();
+    releaseEditorCanvases(false);
+
+    const total = state.pages.length;
+    let firstCoverBlob = null;
+    for (let i = 0; i < total; i++) {
+      if (i === savedIndex) continue;
+      const p = state.pages[i];
+      $('filter-processing').textContent = `Applying to page ${i + 1}/${total}…`;
+      $('filter-processing').classList.remove('hidden');
+
+      let baseRaw = null, rawC = null, finalC = null;
+      try {
+        const blobs = await getPageBlobs(p);
+        if (!blobs.rawBlob) continue;
+        const decoded = await blobToCanvasWithMeta(blobs.rawBlob, MAX_RAW_SIDE);
+        baseRaw = decoded.canvas;
+        rawC = p.rotation ? CVEngine.rotateCanvas(baseRaw, p.rotation) : baseRaw;
+        finalC = await warpAndFilterInWorker(
+          rawC,
+          p.corners,
+          MAX_WARP_SIDE,
+          targetFlatten,
+          targetFilter,
+          targetBrightness,
+          targetContrast
+        );
+        const [finalBlob, thumbBlob] = await Promise.all([
+          canvasToJpgBlob(finalC, 0.92),
+          canvasToJpgBlob(finalC, 0.76, 360)
+        ]);
+        p.thumbDataUrl = makeThumbDataUrl(finalC, 360, 0.74);
+        p.filter = targetFilter;
+        p.brightness = targetBrightness;
+        p.contrast = targetContrast;
+        p.flattenFolds = targetFlatten;
+        if (!window.ClearScanStore) p._fallbackFinalBlob = finalBlob;
+        if (i === 0) firstCoverBlob = thumbBlob || finalBlob;
+        if (window.ClearScanStore) {
+          await ClearScanStore.savePage(doc.id, { ...p, rawBlob: blobs.rawBlob, finalBlob, thumbBlob }, i);
+        }
+      } catch (_) {
+        // Keep page untouched on error
+      } finally {
+        releaseCanvas(finalC);
+        if (rawC && rawC !== baseRaw) releaseCanvas(rawC);
+        releaseCanvas(baseRaw);
+      }
+    }
+
+    await syncActiveDocMeta(firstCoverBlob);
+    $('filter-processing').textContent = 'Enhancing…';
+    $('filter-processing').classList.add('hidden');
+    showToast(`Applied ${FILTER_LABELS[targetFilter] || targetFilter} to all ${total} pages`);
     await processNextInQueue();
   });
 

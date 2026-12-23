@@ -245,6 +245,26 @@ console.log(`Red stamp vivid       : ${redVivid ? 'PASS' : 'FAIL'}`);
 
 if (!(paperClean && inkCrisp && pencilPreserved && blueVivid && redVivid)) allPassed = false;
 
+console.log('\n=== 2B. SAUVOLA B&W, LIGHTEN & GRAY FILTER TESTS ===');
+const bw = CV.applyFilterToRGBA(doc, fw, fh, 'bw', 0, 0);
+const bwPaper = sampleRegion(bw, 10, 10, 40, 30);
+const bwInk = sampleRegion(bw, 50, 45, 190, 60);
+const bwOk = bwPaper.r >= 250 && bwInk.r <= 25;
+console.log(`Sauvola B&W -> paper=${bwPaper.r}, ink=${bwInk.r} : ${bwOk ? 'PASS' : 'FAIL'}`);
+
+const lighten = CV.applyFilterToRGBA(doc, fw, fh, 'lighten', 0, 0);
+const lightPaper = sampleRegion(lighten, 10, 10, 40, 30);
+const lightOk = lightPaper.r >= 200;
+console.log(`Lighten     -> shadowedPaper=${lightPaper.r} : ${lightOk ? 'PASS' : 'FAIL'}`);
+
+const grayF = CV.applyFilterToRGBA(doc, fw, fh, 'gray', 0, 0);
+const grayPaper = sampleRegion(grayF, 10, 10, 40, 30);
+const grayInk = sampleRegion(grayF, 50, 45, 190, 60);
+const grayOk = grayPaper.r >= 235 && grayInk.r <= 40 && grayPaper.r === grayPaper.b;
+console.log(`Gray        -> paper=${grayPaper.r}, ink=${grayInk.r} : ${grayOk ? 'PASS' : 'FAIL'}`);
+
+if (!(bwOk && lightOk && grayOk)) allPassed = false;
+
 console.log('\n=== 3. CAPTURE QUALITY (BLUR & DARKNESS) TESTS ===');
 // Sharp document scene
 const sharpScene = makeScene(280, 360, cases[0].truth, { bgType: 'wood' });

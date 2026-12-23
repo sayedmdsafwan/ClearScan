@@ -1337,6 +1337,25 @@ html, body {
   height: 22px;
 }
 
+.filter-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.filter-actions .secondary-action-btn {
+  flex: 0 0 auto;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #e2e8f0;
+  padding: 12px 14px;
+  white-space: nowrap;
+}
+
+.filter-actions .primary-action-btn {
+  flex: 1;
+}
+
 /* ==================== MODAL BOTTOM SHEET ==================== */
 .modal-backdrop {
   position: fixed;

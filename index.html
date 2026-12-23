@@ -268,7 +268,7 @@
         <button id="btn-filter-back" class="text-btn">Recrop</button>
         <span class="editor-title">Enhance Scan</span>
         <div class="editor-top-right">
-          <button id="btn-filter-flatten" class="toggle-chip active" title="Automatically straighten folded document waves">Flatten</button>
+          <button id="btn-filter-flatten" class="toggle-chip" title="Automatically straighten folded document waves">Flatten</button>
           <button id="btn-filter-compare" class="text-btn" title="Toggle before and after comparison">Compare</button>
           <button id="btn-filter-rotate" class="icon-btn dark-icon-btn" title="Rotate 90°" aria-label="Rotate 90 degrees">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
@@ -289,17 +289,17 @@
             <canvas class="filter-thumb" data-thumb="magic" width="84" height="106"></canvas>
             <span>Magic</span>
           </button>
-          <button class="filter-card" data-filter="soft" role="tab">
-            <canvas class="filter-thumb" data-thumb="soft" width="84" height="106"></canvas>
-            <span>Soft</span>
-          </button>
-          <button class="filter-card" data-filter="bw" role="tab">
-            <canvas class="filter-thumb" data-thumb="bw" width="84" height="106"></canvas>
-            <span>Clear B&amp;W</span>
+          <button class="filter-card" data-filter="lighten" role="tab">
+            <canvas class="filter-thumb" data-thumb="lighten" width="84" height="106"></canvas>
+            <span>Lighten</span>
           </button>
           <button class="filter-card" data-filter="gray" role="tab">
             <canvas class="filter-thumb" data-thumb="gray" width="84" height="106"></canvas>
             <span>Gray</span>
+          </button>
+          <button class="filter-card" data-filter="bw" role="tab">
+            <canvas class="filter-thumb" data-thumb="bw" width="84" height="106"></canvas>
+            <span>B&amp;W</span>
           </button>
           <button class="filter-card" data-filter="original" role="tab">
             <canvas class="filter-thumb" data-thumb="original" width="84" height="106"></canvas>
@@ -320,6 +320,7 @@
         </div>
 
         <div class="filter-actions">
+          <button id="btn-filter-apply-all" class="secondary-action-btn hidden" title="Apply this filter & adjustments to all pages in this document">Apply All</button>
           <button id="btn-filter-save" class="primary-action-btn full-width">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg>
             <span id="filter-save-label">Save Page</span>

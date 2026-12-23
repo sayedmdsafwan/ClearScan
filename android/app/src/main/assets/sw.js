@@ -1,4 +1,4 @@
-const CACHE_NAME = 'clearscan-v1.2.3';
+const CACHE_NAME = 'clearscan-v1.2.4';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -6,6 +6,7 @@ const CORE_ASSETS = [
   './manifest.json',
   './js/cv-engine.js',
   './js/detect-worker.js',
+  './js/process-worker.js',
   './js/pdf-engine.js',
   './js/storage.js',
   './js/app.js',
