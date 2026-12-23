@@ -14,19 +14,29 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.webkit.*
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
 import java.io.File
 import java.io.FileOutputStream
 
+/**
+ * ClearScan v1.2 Native Android Host (Target SDK 37 / Android 17).
+ * - Serves bundled PWA assets & offline OCR runtime from `https://appassets.androidplatform.net/assets/`
+ * - Applies Edge-to-Edge WindowInsets cleanly across Android 7–17
+ * - Bridges Native Camera capture (HD Mode), Gallery/Backup file picker, MediaStore saves & FileProvider Share
+ */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingCameraUri: Uri? = null
     private var pendingPermissionRequest: PermissionRequest? = null
 
     private val fileChooserLauncher = registerForActivityResult(
@@ -34,15 +44,23 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         val cb = filePathCallback ?: return@registerForActivityResult
         filePathCallback = null
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val data = result.data!!
+        val camUri = pendingCameraUri
+        pendingCameraUri = null
+
+        if (result.resultCode == Activity.RESULT_OK) {
+            val data = result.data
             val uris = mutableListOf<Uri>()
-            data.clipData?.let { clip ->
-                for (i in 0 until clip.itemCount) {
-                    uris.add(clip.getItemAt(i).uri)
-                }
-            } ?: data.data?.let { uris.add(it) }
-            cb.onReceiveValue(uris.toTypedArray())
+            if (data != null) {
+                data.clipData?.let { clip ->
+                    for (i in 0 until clip.itemCount) {
+                        uris.add(clip.getItemAt(i).uri)
+                    }
+                } ?: data.data?.let { uris.add(it) }
+            }
+            if (uris.isEmpty() && camUri != null) {
+                uris.add(camUri)
+            }
+            cb.onReceiveValue(if (uris.isNotEmpty()) uris.toTypedArray() else null)
         } else {
             cb.onReceiveValue(null)
         }
@@ -58,10 +76,17 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
         webView = WebView(this)
         setContentView(webView)
+
+        ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
 
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
@@ -73,6 +98,7 @@ class MainActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = false
             allowFileAccess = true
             allowContentAccess = true
+            textZoom = 100
         }
 
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
@@ -105,17 +131,40 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 this@MainActivity.filePathCallback?.onReceiveValue(null)
                 this@MainActivity.filePathCallback = filePathCallback
+                pendingCameraUri = null
+
+                val accepts = fileChooserParams.acceptTypes ?: emptyArray()
+                val wantsBackup = accepts.any { it.contains("clearscan", true) || it.contains("octet-stream", true) }
+
+                if (fileChooserParams.isCaptureEnabled && !wantsBackup) {
+                    try {
+                        val sharedDir = File(cacheDir, "shared").apply { mkdirs() }
+                        val photoFile = File(sharedDir, "capture_${System.currentTimeMillis()}.jpg")
+                        val uri = FileProvider.getUriForFile(this@MainActivity, "${packageName}.fileprovider", photoFile)
+                        pendingCameraUri = uri
+                        val camIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                            putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        fileChooserLauncher.launch(camIntent)
+                        return true
+                    } catch (_: Exception) {
+                        pendingCameraUri = null
+                    }
+                }
+
                 val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "image/*"
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    type = if (wantsBackup) "*/*" else "image/*"
+                    if (!wantsBackup && fileChooserParams.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
                 }
-                fileChooserLauncher.launch(Intent.createChooser(intent, "Select Images"))
+                fileChooserLauncher.launch(Intent.createChooser(intent, if (wantsBackup) "Select ClearScan Backup" else "Select Images"))
                 return true
             }
         }
 
-        // Intercept blob: PDF downloads cleanly via AndroidBridge
         webView.setDownloadListener { url, _, _, _, _ ->
             if (url.startsWith("blob:")) {
                 val js = """
@@ -128,6 +177,17 @@ class MainActivity : AppCompatActivity() {
                 webView.evaluateJavascript(js, null)
             }
         }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
 
         webView.loadUrl("https://appassets.androidplatform.net/assets/index.html")
     }
@@ -207,9 +267,5 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-    }
-
-    override fun onBackPressed() {
-        if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
     }
 }

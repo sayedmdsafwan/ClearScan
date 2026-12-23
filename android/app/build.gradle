@@ -1,53 +1,62 @@
 plugins {
     id 'com.android.application'
-    id 'org.jetbrains.kotlin.android'
 }
 
-def ksPropsFile = file("D:/SafwanApps-Keystore/keystore.properties")
+def ksCandidates = [
+    new File(rootProject.projectDir.parentFile.parentFile, "keystore.properties"),
+    file("F:/Coding Projects/Android Studio Projects/keystore.properties"),
+    file("D:/SafwanApps-Keystore/keystore.properties")
+]
+def ksPropsFile = ksCandidates.find { it.exists() }
 def ksProps = new Properties()
-if (ksPropsFile.exists()) {
-    ksProps.load(new FileInputStream(ksPropsFile))
+if (ksPropsFile != null) {
+    ksPropsFile.withInputStream { ksProps.load(it) }
 }
 
 android {
-    namespace 'com.safwan.clearscan'
-    compileSdk 34
+    namespace = 'com.safwan.clearscan'
+    compileSdk = 37
 
     defaultConfig {
-        applicationId "com.safwan.clearscan"
-        minSdk 24
-        targetSdk 34
-        versionCode 3
-        versionName "1.0.2"
+        applicationId = "com.safwan.clearscan"
+        minSdk = 24
+        targetSdk = 37
+        versionCode = 4
+        versionName = "1.2"
+    }
+
+    androidResources {
+        noCompress += ['gz', 'wasm']
     }
 
     signingConfigs {
         release {
-            storeFile file(ksProps['storeFile'])
-            storePassword ksProps['storePassword']
-            keyAlias ksProps['keyAlias']
-            keyPassword ksProps['keyPassword']
+            if (ksPropsFile != null && ksProps.getProperty('storeFile')) {
+                def sf = new File(ksProps.getProperty('storeFile'))
+                storeFile = sf.isAbsolute() ? sf : new File(ksPropsFile.parentFile, ksProps.getProperty('storeFile'))
+                storePassword = ksProps.getProperty('storePassword')
+                keyAlias = ksProps.getProperty('keyAlias')
+                keyPassword = ksProps.getProperty('keyPassword')
+            }
         }
     }
 
     buildTypes {
         release {
-            minifyEnabled false
-            signingConfig signingConfigs.release
+            minifyEnabled = false
+            signingConfig = signingConfigs.release
         }
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_1_8
-        targetCompatibility JavaVersion.VERSION_1_8
-    }
-    kotlinOptions {
-        jvmTarget = '1.8'
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
 }
 
 dependencies {
-    implementation 'androidx.core:core-ktx:1.13.1'
-    implementation 'androidx.appcompat:appcompat:1.6.1'
-    implementation 'androidx.webkit:webkit:1.11.0'
+    implementation 'androidx.core:core-ktx:1.16.0'
+    implementation 'androidx.activity:activity-ktx:1.10.1'
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.webkit:webkit:1.13.0'
 }
