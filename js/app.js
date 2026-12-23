@@ -41,6 +41,8 @@
     currentBrightness: 0,
     currentContrast: 0,
     currentFlattenFolds: false,
+    currentOverlays: [],
+    currentOcrText: '',
     isComparing: false,
     cameraStream: null,
     cameraTrack: null,
@@ -56,7 +58,7 @@
     pendingUndoDelete: null,
     exportFormat: 'pdf',
     exportPageSize: 'a4',
-    exportQuality: 'balanced',
+    exportQuality: 'medium',
     activeView: 'library'
   };
 
@@ -615,6 +617,7 @@
     const hasDocs = state.docs.length > 0;
     $('lib-empty-state').classList.toggle('hidden', hasDocs);
     $('docs-container').classList.toggle('hidden', !hasDocs);
+    $('btn-lib-merge').classList.toggle('hidden', state.docs.length < 2);
 
     const visibleDocs = getFilteredSortedDocs();
     const q = (state.libSearchQuery || '').trim().toLowerCase();
@@ -781,9 +784,83 @@
     const grid = $('pages-grid');
     grid.innerHTML = '';
 
+    let dragSrcIdx = -1;
+    let touchDragIdx = -1;
+
+    function reorderPages(fromIdx, toIdx) {
+      if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= state.pages.length || toIdx >= state.pages.length) return;
+      const [moved] = state.pages.splice(fromIdx, 1);
+      state.pages.splice(toIdx, 0, moved);
+      renderWorkspace();
+      if (window.ClearScanStore && state.activeDocId) {
+        ClearScanStore.syncPageOrder(state.activeDocId, state.pages);
+      }
+      syncActiveDocMeta();
+    }
+
     state.pages.forEach((page, idx) => {
       const card = document.createElement('div');
       card.className = 'page-card';
+      card.draggable = true;
+      card.dataset.index = String(idx);
+
+      // Desktop HTML5 Drag-to-Reorder
+      card.addEventListener('dragstart', (e) => {
+        dragSrcIdx = idx;
+        card.classList.add('dragging');
+        if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', String(idx)); }
+      });
+      card.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        if (dragSrcIdx !== -1 && dragSrcIdx !== idx) card.classList.add('drag-over');
+      });
+      card.addEventListener('dragleave', () => card.classList.remove('drag-over'));
+      card.addEventListener('drop', (e) => {
+        e.preventDefault();
+        card.classList.remove('drag-over');
+        if (dragSrcIdx !== -1 && dragSrcIdx !== idx) reorderPages(dragSrcIdx, idx);
+        dragSrcIdx = -1;
+      });
+      card.addEventListener('dragend', () => {
+        card.classList.remove('dragging');
+        grid.querySelectorAll('.drag-over').forEach((el) => el.classList.remove('drag-over'));
+        dragSrcIdx = -1;
+      });
+
+      // Mobile Long-Press Touch Drag-to-Reorder
+      let holdTimer = null;
+      card.addEventListener('touchstart', (e) => {
+        if (e.target.closest('button')) return;
+        holdTimer = setTimeout(() => {
+          touchDragIdx = idx;
+          card.classList.add('dragging');
+          if (navigator.vibrate) navigator.vibrate(15);
+        }, 320);
+      }, { passive: true });
+      card.addEventListener('touchmove', (e) => {
+        if (touchDragIdx === -1) { clearTimeout(holdTimer); return; }
+        e.preventDefault();
+        const t = e.touches[0];
+        const overEl = document.elementFromPoint(t.clientX, t.clientY);
+        const overCard = overEl && overEl.closest('.page-card');
+        grid.querySelectorAll('.drag-over').forEach((el) => el.classList.remove('drag-over'));
+        if (overCard && Number(overCard.dataset.index) !== touchDragIdx) {
+          overCard.classList.add('drag-over');
+        }
+      }, { passive: false });
+      card.addEventListener('touchend', (e) => {
+        clearTimeout(holdTimer);
+        if (touchDragIdx === -1) return;
+        const t = e.changedTouches[0];
+        const overEl = document.elementFromPoint(t.clientX, t.clientY);
+        const overCard = overEl && overEl.closest('.page-card');
+        const targetIdx = overCard ? Number(overCard.dataset.index) : -1;
+        const fromIdx = touchDragIdx;
+        touchDragIdx = -1;
+        card.classList.remove('dragging');
+        grid.querySelectorAll('.drag-over').forEach((el) => el.classList.remove('drag-over'));
+        if (targetIdx >= 0 && targetIdx !== fromIdx) reorderPages(fromIdx, targetIdx);
+      });
 
       const thumbWrap = document.createElement('div');
       thumbWrap.className = 'page-thumb-wrap';
@@ -882,6 +959,9 @@
         page.brightness || 0,
         page.contrast || 0
       );
+      if (Array.isArray(page.overlays) && page.overlays.length > 0) {
+        await compositeOverlaysOnCanvas(finalC, page.overlays);
+      }
       const [finalBlob, thumbBlob] = await Promise.all([
         canvasToJpgBlob(finalC, 0.92),
         canvasToJpgBlob(finalC, 0.76, 360)
@@ -1870,7 +1950,10 @@
           filter: 'magic',
           brightness: 0,
           contrast: 0,
-          flattenFolds: false
+          flattenFolds: false,
+          overlays: [],
+          ocrText: '',
+          finalSize: finalBlob ? finalBlob.size : 0
         };
         if (!window.ClearScanStore) {
           pageObj._fallbackRawBlob = rawBlob;
@@ -1912,6 +1995,8 @@
       state.currentBrightness = 0;
       state.currentContrast = 0;
       state.currentFlattenFolds = false;
+      state.currentOverlays = [];
+      state.currentOcrText = '';
       openCropView();
     } catch (_) {
       hideProgress();
@@ -1945,6 +2030,8 @@
       state.currentBrightness = page.brightness;
       state.currentContrast = page.contrast;
       state.currentFlattenFolds = page.flattenFolds === true;
+      state.currentOverlays = Array.isArray(page.overlays) ? page.overlays.map((o) => ({ ...o })) : [];
+      state.currentOcrText = page.ocrText || '';
 
       if (targetView === 'crop') {
         hideProgress();
@@ -2404,6 +2491,7 @@
     requestAnimationFrame(() => {
       renderFilterThumbnails();
       runFilterPreview();
+      renderSignatureOverlays();
     });
   }
 
@@ -2488,6 +2576,11 @@
       state.currentContrast
     );
 
+    // Composite any placed non-destructive signatures/stamps at full resolution
+    if (state.currentOverlays && state.currentOverlays.length > 0) {
+      await compositeOverlaysOnCanvas(finalHighRes, state.currentOverlays);
+    }
+
     const [finalBlob, thumbBlob] = await Promise.all([
       canvasToJpgBlob(finalHighRes, 0.92),
       canvasToJpgBlob(finalHighRes, 0.76, 360)
@@ -2507,7 +2600,10 @@
       filter: state.currentFilter,
       brightness: state.currentBrightness,
       contrast: state.currentContrast,
-      flattenFolds: state.currentFlattenFolds
+      flattenFolds: state.currentFlattenFolds,
+      overlays: state.currentOverlays.map((o) => ({ ...o })),
+      ocrText: state.currentOcrText || '',
+      finalSize: finalBlob ? finalBlob.size : 0
     };
     if (!window.ClearScanStore) {
       pageObj._fallbackRawBlob = rawBlob;
@@ -2525,6 +2621,10 @@
 
     if (window.ClearScanStore) {
       await ClearScanStore.savePage(doc.id, { ...pageObj, rawBlob, finalBlob, thumbBlob }, saveOrder);
+      if (pageObj.ocrText) {
+        const combined = await ClearScanStore.savePageOcrText(doc.id, pageObj.id, pageObj.ocrText);
+        doc.ocrText = combined;
+      }
     }
     await syncActiveDocMeta(saveOrder === 0 ? (thumbBlob || finalBlob) : null);
     return { doc, savedIndex: saveOrder };
@@ -2602,7 +2702,7 @@
   });
 
   // ==================== SMART PDF & JPG EXPORT (iOS PWA + ANDROID APK + DESKTOP) ====================
-  const JPG_QUALITY_MAP = { small: 0.78, balanced: 0.89, hd: 0.96 };
+  const JPG_QUALITY_MAP = { small: 0.74, medium: 0.88, balanced: 0.88, original: 0.96, hd: 0.96 };
 
   function blobToDataUrl(blob) {
     return new Promise((resolve, reject) => {
@@ -2618,9 +2718,14 @@
     const count = state.pages.length;
     $('pdf-pagesize-group').classList.toggle('hidden', !isPdf);
     $('export-ext').textContent = isPdf ? '.pdf' : (count > 1 ? '_p1.jpg' : '.jpg');
+
+    const sizes = state.pages.map((p) => p.finalSize || 260000);
+    const estBytes = PDFEngine.estimatePDFSizeBytes(sizes, state.exportQuality);
+    const estStr = PDFEngine.formatBytes(estBytes);
+
     $('export-summary').textContent = isPdf
-      ? `${count} ${count === 1 ? 'page' : 'pages'} • Zero watermark • Offline PDF`
-      : `${count} crisp ${count === 1 ? 'JPG image' : 'JPG images'} • Zero watermark`;
+      ? `${count} ${count === 1 ? 'page' : 'pages'} • Est. ~${estStr} • Zero watermark`
+      : `${count} crisp ${count === 1 ? 'JPG image' : 'JPG images'} • Est. ~${estStr}`;
 
     if (isIOS) {
       $('export-ios-hint').classList.remove('hidden');
@@ -2663,6 +2768,7 @@
     btn.addEventListener('click', () => {
       state.exportPageSize = btn.dataset.value;
       document.querySelectorAll('#pdf-pagesize .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      syncExportModalUI();
     });
   });
 
@@ -2670,6 +2776,7 @@
     btn.addEventListener('click', () => {
       state.exportQuality = btn.dataset.value;
       document.querySelectorAll('#pdf-quality .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      syncExportModalUI();
     });
   });
 
@@ -2834,6 +2941,666 @@
     window.open(url, '_blank', 'noopener');
     setTimeout(() => URL.revokeObjectURL(url), 60000);
     $('modal-export').classList.add('hidden');
+  });
+
+  // ==================== PHASE 6.1: INSERT PAGE & MERGE DOCUMENTS ====================
+  $('btn-ws-insert').addEventListener('click', async () => {
+    const maxPos = state.pages.length + 1;
+    const rawPos = await showInputSheet({
+      title: 'Insert Page at Position',
+      label: `Page number (1 to ${maxPos})`,
+      value: '1',
+      okText: 'Select Photo'
+    });
+    if (rawPos === null) return;
+    const num = Math.max(1, Math.min(maxPos, parseInt(rawPos, 10) || 1));
+    state.insertAtIndex = num - 1;
+    $('input-gallery').click();
+  });
+
+  function openMergeModal() {
+    if (state.docs.length < 2) {
+      showToast('Create at least 2 documents to merge');
+      return;
+    }
+    $('merge-doc-name').value = `Merged_${makeDefaultDocName()}`;
+    const list = $('merge-doc-list');
+    list.innerHTML = '';
+    state.docs.forEach((doc) => {
+      const row = document.createElement('label');
+      row.className = 'merge-item';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = doc.id;
+      cb.addEventListener('change', updateMergeConfirmState);
+      const span = document.createElement('span');
+      span.textContent = `${doc.name} (${doc.pageCount} ${doc.pageCount === 1 ? 'page' : 'pages'})`;
+      row.appendChild(cb);
+      row.appendChild(span);
+      list.appendChild(row);
+    });
+    updateMergeConfirmState();
+    $('modal-merge').classList.remove('hidden');
+  }
+
+  function updateMergeConfirmState() {
+    const checked = $('merge-doc-list').querySelectorAll('input:checked');
+    $('btn-merge-confirm').disabled = checked.length < 2;
+  }
+
+  $('btn-lib-merge').addEventListener('click', openMergeModal);
+  $('btn-merge-close').addEventListener('click', () => $('modal-merge').classList.add('hidden'));
+  $('btn-merge-cancel').addEventListener('click', () => $('modal-merge').classList.add('hidden'));
+  $('modal-merge').addEventListener('click', (e) => {
+    if (e.target === $('modal-merge')) $('modal-merge').classList.add('hidden');
+  });
+
+  $('btn-merge-confirm').addEventListener('click', async () => {
+    const ids = Array.from($('merge-doc-list').querySelectorAll('input:checked')).map((el) => el.value);
+    if (ids.length < 2 || !window.ClearScanStore) return;
+    const name = ($('merge-doc-name').value || '').trim().replace(/[\\/:*?"<>|]/g, '_') || makeDefaultDocName();
+    $('modal-merge').classList.add('hidden');
+    showProgress('Merging documents…');
+    try {
+      const merged = await ClearScanStore.mergeDocuments(ids, name);
+      state.docs.unshift(merged);
+      renderLibrary();
+      hideProgress();
+      showToast(`Merged ${merged.pageCount} pages into "${merged.name}"`);
+      await openDocument(merged.id);
+    } catch (_) {
+      hideProgress();
+      showToast('Merge failed');
+    }
+  });
+
+  // ==================== PHASE 6.2: ID CARD MODE (FRONT + BACK ON 1 REAL-SIZE A4) ====================
+  const idCardState = { frontBlob: null, backBlob: null, activeSide: 'front' };
+
+  function resetIdCardModal() {
+    idCardState.frontBlob = null;
+    idCardState.backBlob = null;
+    ['front', 'back'].forEach((side) => {
+      const img = $(`img-id-${side}`);
+      img.removeAttribute('src');
+      img.classList.add('hidden');
+      $(`btn-id-${side}`).classList.remove('filled');
+      $(`lbl-id-${side}`).textContent = side === 'front' ? '1. Tap for Front Side' : '2. Tap for Back Side';
+    });
+    $('btn-id-build').disabled = true;
+  }
+
+  function openIdCardModal() {
+    resetIdCardModal();
+    $('modal-id-card').classList.remove('hidden');
+  }
+
+  $('btn-lib-id-card').addEventListener('click', () => {
+    state.activeDocId = null;
+    state.pages = [];
+    openIdCardModal();
+  });
+  $('btn-ws-id-card').addEventListener('click', openIdCardModal);
+  $('btn-id-close').addEventListener('click', () => $('modal-id-card').classList.add('hidden'));
+  $('btn-id-cancel').addEventListener('click', () => $('modal-id-card').classList.add('hidden'));
+  $('modal-id-card').addEventListener('click', (e) => {
+    if (e.target === $('modal-id-card')) $('modal-id-card').classList.add('hidden');
+  });
+
+  $('btn-id-front').addEventListener('click', () => {
+    idCardState.activeSide = 'front';
+    $('input-id-card-file').click();
+  });
+  $('btn-id-back').addEventListener('click', () => {
+    idCardState.activeSide = 'back';
+    $('input-id-card-file').click();
+  });
+
+  $('input-id-card-file').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    const side = idCardState.activeSide;
+    showProgress(`Enhancing ID ${side}…`);
+    let rawC = null, enhanced = null;
+    try {
+      rawC = await fileToCanvas(file, 2200);
+      const det = CVEngine.detectDocumentCorners(rawC);
+      const corners = det.detected ? det.corners : [{ x: 0.02, y: 0.02 }, { x: 0.98, y: 0.02 }, { x: 0.98, y: 0.98 }, { x: 0.02, y: 0.98 }];
+      enhanced = await warpAndFilterInWorker(rawC, corners, 1400, false, 'lighten', 0, 6);
+      // Force landscape orientation for standard ID-1 card
+      if (enhanced.height > enhanced.width) {
+        const rot = CVEngine.rotateCanvas90(enhanced);
+        releaseCanvas(enhanced);
+        enhanced = rot;
+      }
+      const blob = await canvasToJpgBlob(enhanced, 0.94);
+      const thumb = makeThumbDataUrl(enhanced, 320, 0.78);
+      if (side === 'front') idCardState.frontBlob = blob;
+      else idCardState.backBlob = blob;
+      const img = $(`img-id-${side}`);
+      img.src = thumb;
+      img.classList.remove('hidden');
+      $(`btn-id-${side}`).classList.add('filled');
+      $(`lbl-id-${side}`).textContent = side === 'front' ? 'Front Ready' : 'Back Ready';
+      $('btn-id-build').disabled = !(idCardState.frontBlob && idCardState.backBlob);
+    } catch (_) {
+      showToast('Could not process ID photo');
+    } finally {
+      releaseCanvas(enhanced);
+      releaseCanvas(rawC);
+      hideProgress();
+    }
+  });
+
+  $('btn-id-build').addEventListener('click', async () => {
+    if (!idCardState.frontBlob || !idCardState.backBlob) return;
+    $('modal-id-card').classList.add('hidden');
+    showProgress('Composing real-size A4 ID sheet…');
+    let frontC = null, backC = null, a4 = null;
+    try {
+      frontC = (await blobToCanvasWithMeta(idCardState.frontBlob, 1400)).canvas;
+      backC = (await blobToCanvasWithMeta(idCardState.backBlob, 1400)).canvas;
+
+      // Exact A4 aspect (210mm x 297mm) at max 2500px height -> 1768 x 2500 px
+      const a4W = 1768;
+      const a4H = 2500;
+      a4 = document.createElement('canvas');
+      a4.width = a4W;
+      a4.height = a4H;
+      const ctx = a4.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, a4W, a4H);
+
+      // Exact ISO/IEC 7810 ID-1 physical size: 85.6mm x 53.98mm on 210mm x 297mm A4
+      const cardW = Math.round(a4W * (85.6 / 210));
+      const cardH = Math.round(a4H * (53.98 / 297));
+      const cx = Math.round((a4W - cardW) / 2);
+      const gap = Math.round(a4H * 0.06);
+      const topY = Math.round((a4H - (cardH * 2 + gap)) / 2);
+
+      // Draw Front & Back with subtle crisp hairline border for clean cutting/printing
+      ctx.drawImage(frontC, cx, topY, cardW, cardH);
+      ctx.drawImage(backC, cx, topY + cardH + gap, cardW, cardH);
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.22)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(cx, topY, cardW, cardH);
+      ctx.strokeRect(cx, topY + cardH + gap, cardW, cardH);
+
+      const [rawBlob, finalBlob, thumbBlob] = await Promise.all([
+        canvasToJpgBlob(a4, RAW_JPEG_QUALITY),
+        canvasToJpgBlob(a4, 0.93),
+        canvasToJpgBlob(a4, 0.78, 360)
+      ]);
+      const thumbDataUrl = makeThumbDataUrl(a4, 360, 0.76);
+
+      const doc = state.activeDocId ? ensureActiveDoc() : createDocRecord(`ID_Card_${makeDefaultDocName().slice(5)}`);
+      const pageObj = {
+        id: `${Date.now()}_id_${Math.random().toString(36).slice(2, 6)}`,
+        docId: doc.id,
+        thumbDataUrl,
+        corners: [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }],
+        rotation: 0,
+        filter: 'original',
+        brightness: 0,
+        contrast: 0,
+        flattenFolds: false,
+        overlays: [],
+        ocrText: '',
+        finalSize: finalBlob ? finalBlob.size : 0
+      };
+      if (!window.ClearScanStore) {
+        pageObj._fallbackRawBlob = rawBlob;
+        pageObj._fallbackFinalBlob = finalBlob;
+      }
+      const order = state.pages.length;
+      state.pages.push(pageObj);
+      if (window.ClearScanStore) {
+        await ClearScanStore.savePage(doc.id, { ...pageObj, rawBlob, finalBlob, thumbBlob }, order);
+      }
+      await syncActiveDocMeta(order === 0 ? (thumbBlob || finalBlob) : null);
+      renderWorkspace();
+      showView('workspace');
+      showToast('ID Card A4 page created at 1:1 physical size');
+    } catch (_) {
+      showToast('Could not create ID Card page');
+    } finally {
+      releaseCanvas(frontC);
+      releaseCanvas(backC);
+      releaseCanvas(a4);
+      hideProgress();
+    }
+  });
+
+  // ==================== PHASE 6.4: SIGNATURE & STAMP (DRAW / IMPORT / PLACE / RESIZE) ====================
+  const sigCanvas = $('sig-draw-canvas');
+  const sigCtx = sigCanvas.getContext('2d');
+  let sigDrawing = false;
+  let sigHasInk = false;
+  let sigColor = '#0f172a';
+  let savedSignatures = [];
+
+  function clearSigPad() {
+    sigCtx.clearRect(0, 0, sigCanvas.width, sigCanvas.height);
+    sigHasInk = false;
+    $('sig-pad-hint').classList.remove('hidden');
+  }
+
+  function getSigPos(e) {
+    const rect = sigCanvas.getBoundingClientRect();
+    const cx = e.touches ? e.touches[0].clientX : e.clientX;
+    const cy = e.touches ? e.touches[0].clientY : e.clientY;
+    return {
+      x: ((cx - rect.left) / rect.width) * sigCanvas.width,
+      y: ((cy - rect.top) / rect.height) * sigCanvas.height
+    };
+  }
+
+  function onSigDown(e) {
+    e.preventDefault();
+    sigDrawing = true;
+    sigHasInk = true;
+    $('sig-pad-hint').classList.add('hidden');
+    const p = getSigPos(e);
+    sigCtx.strokeStyle = sigColor;
+    sigCtx.lineWidth = 4.2;
+    sigCtx.lineCap = 'round';
+    sigCtx.lineJoin = 'round';
+    sigCtx.beginPath();
+    sigCtx.moveTo(p.x, p.y);
+  }
+
+  function onSigMove(e) {
+    if (!sigDrawing) return;
+    e.preventDefault();
+    const p = getSigPos(e);
+    sigCtx.lineTo(p.x, p.y);
+    sigCtx.stroke();
+  }
+
+  function onSigUp() {
+    sigDrawing = false;
+  }
+
+  sigCanvas.addEventListener('mousedown', onSigDown);
+  sigCanvas.addEventListener('mousemove', onSigMove);
+  window.addEventListener('mouseup', onSigUp);
+  sigCanvas.addEventListener('touchstart', onSigDown, { passive: false });
+  sigCanvas.addEventListener('touchmove', onSigMove, { passive: false });
+  window.addEventListener('touchend', onSigUp);
+
+  document.querySelectorAll('#sig-ink-colors .ink-dot').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      sigColor = btn.dataset.color || '#0f172a';
+      document.querySelectorAll('#sig-ink-colors .ink-dot').forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  $('btn-sig-clear').addEventListener('click', clearSigPad);
+
+  function extractTrimmedSignaturePng(sourceCanvas) {
+    const w = sourceCanvas.width, h = sourceCanvas.height;
+    const data = sourceCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+    let minX = w, minY = h, maxX = -1, maxY = -1;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (data[(y * w + x) * 4 + 3] > 20) {
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX <= minX || maxY <= minY) return null;
+    const pad = 8;
+    const sx = Math.max(0, minX - pad);
+    const sy = Math.max(0, minY - pad);
+    const sw = Math.min(w - sx, maxX - minX + pad * 2);
+    const sh = Math.min(h - sy, maxY - minY + pad * 2);
+    const out = document.createElement('canvas');
+    out.width = sw;
+    out.height = sh;
+    out.getContext('2d').drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+    const dataUrl = out.toDataURL('image/png');
+    const aspect = sw / Math.max(1, sh);
+    releaseCanvas(out);
+    return { dataUrl, aspect };
+  }
+
+  function convertPhotoToTransparentStamp(canvas) {
+    const w = canvas.width, h = canvas.height;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const img = ctx.getImageData(0, 0, w, h);
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      // Knock out light neutral paper background cleanly while preserving ink & colored stamps
+      if (lum > 188 && sat < 36) {
+        d[i + 3] = 0;
+      } else if (lum > 150 && sat < 26) {
+        d[i + 3] = Math.round(((188 - lum) / 38) * 255);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    return extractTrimmedSignaturePng(canvas);
+  }
+
+  function placeSignatureOverlay(dataUrl, aspect = 2.4) {
+    const w = 0.34;
+    const canvasAspect = (filterCanvas.width || 3) / Math.max(1, filterCanvas.height || 4);
+    const h = Math.min(0.45, Math.max(0.06, (w * canvasAspect) / Math.max(0.4, aspect)));
+    state.currentOverlays.push({
+      dataUrl,
+      x: 0.56,
+      y: Math.min(0.84, 0.78 - h * 0.5),
+      w,
+      h
+    });
+    renderSignatureOverlays();
+  }
+
+  function renderSignatureOverlays() {
+    const layer = $('sig-overlay-layer');
+    if (!layer) return;
+    layer.innerHTML = '';
+    state.currentOverlays.forEach((ov, idx) => {
+      const box = document.createElement('div');
+      box.className = 'sig-box';
+      box.style.left = `${ov.x * 100}%`;
+      box.style.top = `${ov.y * 100}%`;
+      box.style.width = `${ov.w * 100}%`;
+      box.style.height = `${ov.h * 100}%`;
+
+      const img = document.createElement('img');
+      img.src = ov.dataUrl;
+      img.alt = 'Signature';
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'sig-box-del';
+      delBtn.textContent = '×';
+      delBtn.setAttribute('aria-label', 'Remove signature');
+      delBtn.onclick = (e) => {
+        e.stopPropagation();
+        state.currentOverlays.splice(idx, 1);
+        renderSignatureOverlays();
+      };
+
+      const resizeHandle = document.createElement('div');
+      resizeHandle.className = 'sig-box-resize';
+
+      // Pointer drag to move overlay
+      box.addEventListener('pointerdown', (e) => {
+        if (e.target === delBtn || e.target === resizeHandle) return;
+        e.preventDefault();
+        box.setPointerCapture(e.pointerId);
+        const rect = layer.getBoundingClientRect();
+        const startX = e.clientX, startY = e.clientY;
+        const origX = ov.x, origY = ov.y;
+        const onMove = (ev) => {
+          ov.x = Math.max(0, Math.min(1 - ov.w, origX + (ev.clientX - startX) / Math.max(1, rect.width)));
+          ov.y = Math.max(0, Math.min(1 - ov.h, origY + (ev.clientY - startY) / Math.max(1, rect.height)));
+          box.style.left = `${ov.x * 100}%`;
+          box.style.top = `${ov.y * 100}%`;
+        };
+        const onUp = () => {
+          box.removeEventListener('pointermove', onMove);
+          box.removeEventListener('pointerup', onUp);
+        };
+        box.addEventListener('pointermove', onMove);
+        box.addEventListener('pointerup', onUp);
+      });
+
+      // Pointer drag to resize overlay proportionally
+      resizeHandle.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        resizeHandle.setPointerCapture(e.pointerId);
+        const rect = layer.getBoundingClientRect();
+        const startX = e.clientX;
+        const origW = ov.w, origH = ov.h;
+        const ratio = origH / Math.max(0.01, origW);
+        const onMove = (ev) => {
+          const nw = Math.max(0.10, Math.min(1 - ov.x, origW + (ev.clientX - startX) / Math.max(1, rect.width)));
+          const nh = Math.min(1 - ov.y, nw * ratio);
+          ov.w = nw;
+          ov.h = nh;
+          box.style.width = `${ov.w * 100}%`;
+          box.style.height = `${ov.h * 100}%`;
+        };
+        const onUp = () => {
+          resizeHandle.removeEventListener('pointermove', onMove);
+          resizeHandle.removeEventListener('pointerup', onUp);
+        };
+        resizeHandle.addEventListener('pointermove', onMove);
+        resizeHandle.addEventListener('pointerup', onUp);
+      });
+
+      box.appendChild(img);
+      box.appendChild(delBtn);
+      box.appendChild(resizeHandle);
+      layer.appendChild(box);
+    });
+  }
+
+  async function compositeOverlaysOnCanvas(targetCanvas, overlays) {
+    const ctx = targetCanvas.getContext('2d');
+    const w = targetCanvas.width, h = targetCanvas.height;
+    for (const ov of overlays) {
+      await new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          ctx.drawImage(img, ov.x * w, ov.y * h, ov.w * w, ov.h * h);
+          resolve();
+        };
+        img.onerror = () => resolve();
+        img.src = ov.dataUrl;
+      });
+    }
+  }
+
+  function renderSavedSignaturesStrip() {
+    const strip = $('saved-sigs-strip');
+    strip.innerHTML = '';
+    strip.classList.toggle('hidden', savedSignatures.length === 0);
+    savedSignatures.forEach((sig) => {
+      const btn = document.createElement('button');
+      btn.className = 'saved-sig-item';
+      btn.title = 'Tap to place saved signature';
+      const img = document.createElement('img');
+      img.src = sig.dataUrl;
+      img.alt = sig.name;
+      btn.appendChild(img);
+      btn.onclick = () => {
+        placeSignatureOverlay(sig.dataUrl, sig.aspect || 2.4);
+        $('modal-signature').classList.add('hidden');
+        showToast('Drag signature to position or corner to resize');
+      };
+      strip.appendChild(btn);
+    });
+  }
+
+  $('btn-filter-sign').addEventListener('click', async () => {
+    clearSigPad();
+    if (window.ClearScanStore) savedSignatures = await ClearScanStore.loadSignatures();
+    renderSavedSignaturesStrip();
+    $('modal-signature').classList.remove('hidden');
+  });
+  $('btn-sig-close').addEventListener('click', () => $('modal-signature').classList.add('hidden'));
+  $('btn-sig-cancel').addEventListener('click', () => $('modal-signature').classList.add('hidden'));
+  $('modal-signature').addEventListener('click', (e) => {
+    if (e.target === $('modal-signature')) $('modal-signature').classList.add('hidden');
+  });
+
+  $('btn-sig-place').addEventListener('click', async () => {
+    if (!sigHasInk) { showToast('Draw a signature or import a stamp first'); return; }
+    const trimmed = extractTrimmedSignaturePng(sigCanvas);
+    if (!trimmed) { showToast('Draw a signature first'); return; }
+    if (window.ClearScanStore) {
+      const rec = await ClearScanStore.saveSignature({ name: 'Signature', ...trimmed });
+      if (rec) savedSignatures.unshift(rec);
+    }
+    placeSignatureOverlay(trimmed.dataUrl, trimmed.aspect);
+    $('modal-signature').classList.add('hidden');
+    showToast('Drag signature to move, pull dot to resize');
+  });
+
+  $('btn-sig-import').addEventListener('click', () => $('input-sig-import').click());
+  $('input-sig-import').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    let c = null;
+    try {
+      c = await fileToCanvas(file, 720);
+      const trimmed = convertPhotoToTransparentStamp(c);
+      releaseCanvas(c);
+      c = null;
+      if (!trimmed) { showToast('Could not detect ink in photo'); return; }
+      if (window.ClearScanStore) {
+        const rec = await ClearScanStore.saveSignature({ name: 'Stamp', ...trimmed });
+        if (rec) savedSignatures.unshift(rec);
+      }
+      placeSignatureOverlay(trimmed.dataUrl, trimmed.aspect);
+      $('modal-signature').classList.add('hidden');
+      showToast('Stamp placed — drag to position or resize');
+    } catch (_) {
+      releaseCanvas(c);
+      showToast('Could not import stamp');
+    }
+  });
+
+  // ==================== PHASE 6.5: OFFLINE OCR (TESSERACT.JS ENG + BEN) ====================
+  let ocrSelectedLang = 'eng+ben';
+  document.querySelectorAll('#ocr-lang-select .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      ocrSelectedLang = btn.dataset.value || 'eng+ben';
+      document.querySelectorAll('#ocr-lang-select .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  $('btn-filter-ocr').addEventListener('click', () => {
+    $('ocr-result-text').value = state.currentOcrText || '';
+    $('btn-ocr-copy').disabled = !(state.currentOcrText && state.currentOcrText.trim());
+    $('ocr-progress-wrap').classList.add('hidden');
+    $('modal-ocr').classList.remove('hidden');
+  });
+
+  $('btn-ocr-close').addEventListener('click', () => $('modal-ocr').classList.add('hidden'));
+  $('modal-ocr').addEventListener('click', (e) => {
+    if (e.target === $('modal-ocr')) $('modal-ocr').classList.add('hidden');
+  });
+
+  $('btn-ocr-run').addEventListener('click', async () => {
+    if (!window.OCREngine || !state.currentWarpedCanvas) return;
+    const runBtn = $('btn-ocr-run');
+    runBtn.disabled = true;
+    $('ocr-progress-wrap').classList.remove('hidden');
+    $('ocr-progress-fill').style.width = '5%';
+    $('ocr-progress-label').textContent = 'Starting offline OCR…';
+
+    let ocrCanvas = null;
+    try {
+      // Run OCR on clean Magic/B&W filtered canvas (<=1800px for fast, accurate recognition)
+      const scaled = makeDownscaledCopy(state.currentWarpedCanvas, 1800);
+      ocrCanvas = await filterInWorker(scaled, state.currentFilter === 'original' ? 'magic' : state.currentFilter, state.currentBrightness, state.currentContrast);
+      if (scaled !== state.currentWarpedCanvas) releaseCanvas(scaled);
+      const blob = await canvasToJpgBlob(ocrCanvas, 0.92);
+      releaseCanvas(ocrCanvas);
+      ocrCanvas = null;
+
+      const text = await OCREngine.recognize(blob, ocrSelectedLang, (status, pct) => {
+        $('ocr-progress-fill').style.width = `${Math.max(5, Math.min(100, pct))}%`;
+        $('ocr-progress-label').textContent = `${status} (${pct}%)`;
+      });
+
+      state.currentOcrText = text;
+      $('ocr-result-text').value = text || '(No text detected)';
+      $('btn-ocr-copy').disabled = !text;
+
+      // Persist immediately if editing an existing saved page so Library Search finds it right away
+      if (state.editingIndex >= 0 && state.pages[state.editingIndex]) {
+        const page = state.pages[state.editingIndex];
+        page.ocrText = text;
+        if (window.ClearScanStore && state.activeDocId) {
+          const combined = await ClearScanStore.savePageOcrText(state.activeDocId, page.id, text);
+          const doc = getActiveDoc();
+          if (doc) doc.ocrText = combined;
+        }
+      }
+      showToast(text ? 'Text recognized offline!' : 'No readable text found');
+    } catch (err) {
+      showToast('OCR failed — check offline files');
+    } finally {
+      releaseCanvas(ocrCanvas);
+      runBtn.disabled = false;
+    }
+  });
+
+  $('btn-ocr-copy').addEventListener('click', async () => {
+    const text = $('ocr-result-text').value;
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        $('ocr-result-text').select();
+        document.execCommand('copy');
+      }
+      showToast('Copied text to clipboard');
+    } catch (_) {
+      showToast('Select and copy text manually');
+    }
+  });
+
+  // ==================== PHASE 6.6: FULL BACKUP & RESTORE (SINGLE .clearscan FILE) ====================
+  $('btn-lib-backup').addEventListener('click', () => $('modal-backup').classList.remove('hidden'));
+  $('btn-backup-close').addEventListener('click', () => $('modal-backup').classList.add('hidden'));
+  $('modal-backup').addEventListener('click', (e) => {
+    if (e.target === $('modal-backup')) $('modal-backup').classList.add('hidden');
+  });
+
+  $('btn-backup-export').addEventListener('click', async () => {
+    if (!window.ClearScanStore) return;
+    $('modal-backup').classList.add('hidden');
+    showProgress('Building single-file backup…');
+    try {
+      const blob = await ClearScanStore.exportFullBackup();
+      const now = new Date();
+      const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
+      const filename = `ClearScan_Backup_${stamp}.clearscan`;
+      hideProgress();
+      const res = await shareOrSaveFiles([{ blob, filename, mime: 'application/octet-stream' }], isIOS);
+      if (res === 'downloaded') showToast(`Exported ${filename}`);
+      else if (res === 'shared') showToast('Backup saved / shared');
+    } catch (_) {
+      hideProgress();
+      showToast('Backup export failed');
+    }
+  });
+
+  $('btn-backup-restore').addEventListener('click', () => {
+    $('modal-backup').classList.add('hidden');
+    $('input-backup-restore').click();
+  });
+
+  $('input-backup-restore').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file || !window.ClearScanStore) return;
+    showProgress('Restoring backup…');
+    try {
+      const res = await ClearScanStore.importFullBackup(file);
+      state.docs = await ClearScanStore.loadDocs();
+      renderLibrary();
+      hideProgress();
+      showToast(`Restored ${res.docsAdded} docs (${res.pagesAdded} pages)`);
+    } catch (err) {
+      hideProgress();
+      showToast(err && err.message ? err.message : 'Invalid backup file');
+    }
   });
 
   // Expose minimal test hook for automated verification

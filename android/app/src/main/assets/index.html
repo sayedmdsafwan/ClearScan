@@ -39,6 +39,15 @@
         </div>
         <div class="top-actions">
           <button id="btn-lib-hd-mode" class="hd-mode-chip hidden" title="Native HD camera mode is on — tap to switch back to Live Camera">HD Cam</button>
+          <button id="btn-lib-id-card" class="icon-btn" title="ID Card Mode (Front + Back on A4)" aria-label="ID Card Mode">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2.5"/><circle cx="8" cy="12" r="2"/><path d="M13 10h5M13 14h4"/></svg>
+          </button>
+          <button id="btn-lib-merge" class="icon-btn hidden" title="Merge multiple PDFs into one" aria-label="Merge PDFs">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+          </button>
+          <button id="btn-lib-backup" class="icon-btn" title="Backup & Restore all documents" aria-label="Backup and Restore">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          </button>
           <button id="btn-lib-theme-toggle" class="icon-btn" title="Switch light or dark theme" aria-label="Switch light or dark theme">
             <svg class="icon-sun hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
             <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
@@ -162,8 +171,12 @@
               <span id="page-count-label">0 Pages</span>
               <span class="session-pill saved-pill" id="session-status-pill">1 Combined PDF</span>
             </div>
-            <span class="hint-text">Tap page to edit</span>
+            <div class="ws-meta-actions">
+              <button id="btn-ws-id-card" class="mini-pill-btn" title="Add Front + Back ID Card page">ID Card</button>
+              <button id="btn-ws-insert" class="mini-pill-btn" title="Insert a page at a chosen position">+ Insert</button>
+            </div>
           </div>
+          <div class="drag-hint">Hold &amp; drag pages to reorder • Tap a page to enhance, sign, or OCR</div>
           <div id="pages-grid" class="pages-grid"></div>
         </div>
       </main>
@@ -189,6 +202,9 @@
 
     <input type="file" id="input-gallery" accept="image/*" multiple class="hidden" />
     <input type="file" id="input-native-camera" accept="image/*" capture="environment" class="hidden" />
+    <input type="file" id="input-sig-import" accept="image/*" class="hidden" />
+    <input type="file" id="input-backup-restore" accept=".clearscan,application/octet-stream" class="hidden" />
+    <input type="file" id="input-id-card-file" accept="image/*" class="hidden" />
 
     <!-- ==================== VIEW 2: LIVE CAMERA ==================== -->
     <section id="view-camera" class="view camera-view" aria-label="Live Camera">
@@ -283,8 +299,9 @@
     <section id="view-filter" class="view editor-view" aria-label="Filter Studio">
       <header class="editor-top-bar">
         <button id="btn-filter-back" class="text-btn">Recrop</button>
-        <span class="editor-title">Enhance Scan</span>
         <div class="editor-top-right">
+          <button id="btn-filter-sign" class="toggle-chip" title="Add drawn or imported signature or stamp">Sign</button>
+          <button id="btn-filter-ocr" class="toggle-chip" title="Extract text offline (English + Bengali)">OCR</button>
           <button id="btn-filter-flatten" class="toggle-chip" title="Automatically straighten folded document waves">Flatten</button>
           <button id="btn-filter-compare" class="text-btn" title="Toggle before and after comparison">Compare</button>
           <button id="btn-filter-rotate" class="icon-btn dark-icon-btn" title="Rotate 90°" aria-label="Rotate 90 degrees">
@@ -293,8 +310,11 @@
         </div>
       </header>
 
-      <div class="canvas-stage">
-        <canvas id="filter-canvas"></canvas>
+      <div class="canvas-stage" id="filter-stage">
+        <div class="filter-canvas-wrap" id="filter-canvas-wrap">
+          <canvas id="filter-canvas"></canvas>
+          <div id="sig-overlay-layer" class="sig-overlay-layer"></div>
+        </div>
         <div id="filter-compare-pill" class="compare-pill hidden">Original (Before)</div>
         <div id="filter-processing" class="processing-pill hidden">Enhancing…</div>
       </div>
@@ -377,17 +397,18 @@
           <div class="form-group" id="pdf-pagesize-group">
             <label>Page Size</label>
             <div class="segmented-control" id="pdf-pagesize">
-              <button class="seg-btn active" data-value="a4">A4 Standard</button>
-              <button class="seg-btn" data-value="fit">Fit to Scan</button>
+              <button class="seg-btn active" data-value="a4">A4</button>
+              <button class="seg-btn" data-value="letter">Letter</button>
+              <button class="seg-btn" data-value="fit">Fit</button>
             </div>
           </div>
 
           <div class="form-group">
-            <label>Quality &amp; File Size</label>
+            <label>File Size &amp; Quality</label>
             <div class="segmented-control" id="pdf-quality">
               <button class="seg-btn" data-value="small">Small</button>
-              <button class="seg-btn active" data-value="balanced">Balanced</button>
-              <button class="seg-btn" data-value="hd">HD</button>
+              <button class="seg-btn active" data-value="medium">Medium</button>
+              <button class="seg-btn" data-value="original">Original</button>
             </div>
           </div>
 
@@ -485,6 +506,139 @@
       </div>
     </div>
 
+    <!-- ==================== MODAL: MERGE DOCUMENTS ==================== -->
+    <div id="modal-merge" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="merge-modal-title">
+      <div class="modal-sheet">
+        <div class="sheet-handle"></div>
+        <div class="modal-header">
+          <h3 id="merge-modal-title">Merge Documents</h3>
+          <button id="btn-merge-close" class="icon-btn" aria-label="Close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="form-group">
+          <label for="merge-doc-name">Merged PDF Name</label>
+          <div class="input-with-suffix">
+            <input type="text" id="merge-doc-name" value="Merged_Document" autocomplete="off" />
+          </div>
+        </div>
+        <div id="merge-doc-list" class="merge-doc-list"></div>
+        <div class="quality-warn-actions">
+          <button id="btn-merge-cancel" class="secondary-action-btn">Cancel</button>
+          <button id="btn-merge-confirm" class="primary-action-btn" disabled>Merge Selected</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: ID CARD MODE (FRONT + BACK ON 1 A4) ==================== -->
+    <div id="modal-id-card" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="id-card-title">
+      <div class="modal-sheet">
+        <div class="sheet-handle"></div>
+        <div class="modal-header">
+          <h3 id="id-card-title">ID Card Mode (Real-Size A4)</h3>
+          <button id="btn-id-close" class="icon-btn" aria-label="Close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <p class="confirm-sheet-msg">Capture or pick Front and Back. ClearScan places both at exact physical ID-1 size (85.6 × 54 mm) centered on one A4 page.</p>
+        <div class="id-card-slots">
+          <button id="btn-id-front" class="id-slot-card">
+            <img id="img-id-front" class="hidden" alt="ID Front" />
+            <span class="id-slot-label" id="lbl-id-front">1. Tap for Front Side</span>
+          </button>
+          <button id="btn-id-back" class="id-slot-card">
+            <img id="img-id-back" class="hidden" alt="ID Back" />
+            <span class="id-slot-label" id="lbl-id-back">2. Tap for Back Side</span>
+          </button>
+        </div>
+        <div class="quality-warn-actions">
+          <button id="btn-id-cancel" class="secondary-action-btn">Cancel</button>
+          <button id="btn-id-build" class="primary-action-btn" disabled>Create A4 Page</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: SIGNATURE & STAMP ==================== -->
+    <div id="modal-signature" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sig-modal-title">
+      <div class="modal-sheet">
+        <div class="sheet-handle"></div>
+        <div class="modal-header">
+          <h3 id="sig-modal-title">Signature &amp; Stamp</h3>
+          <button id="btn-sig-close" class="icon-btn" aria-label="Close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div id="saved-sigs-strip" class="saved-sigs-strip hidden"></div>
+        <div class="sig-pad-wrap">
+          <canvas id="sig-draw-canvas" width="560" height="220"></canvas>
+          <span class="sig-pad-hint" id="sig-pad-hint">Draw signature here</span>
+        </div>
+        <div class="sig-controls-row">
+          <div class="ink-swatches" id="sig-ink-colors">
+            <button class="ink-dot active" data-color="#0f172a" style="background:#0f172a" aria-label="Black ink"></button>
+            <button class="ink-dot" data-color="#1d4ed8" style="background:#1d4ed8" aria-label="Blue ink"></button>
+            <button class="ink-dot" data-color="#dc2626" style="background:#dc2626" aria-label="Red stamp ink"></button>
+          </div>
+          <div class="sig-pad-btns">
+            <button id="btn-sig-clear" class="mini-pill-btn">Clear</button>
+            <button id="btn-sig-import" class="mini-pill-btn">Import Photo</button>
+          </div>
+        </div>
+        <div class="quality-warn-actions">
+          <button id="btn-sig-cancel" class="secondary-action-btn">Close</button>
+          <button id="btn-sig-place" class="primary-action-btn">Place on Page</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: OFFLINE OCR (ENGLISH + BENGALI) ==================== -->
+    <div id="modal-ocr" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ocr-modal-title">
+      <div class="modal-sheet">
+        <div class="sheet-handle"></div>
+        <div class="modal-header">
+          <h3 id="ocr-modal-title">Offline Text Recognition (OCR)</h3>
+          <button id="btn-ocr-close" class="icon-btn" aria-label="Close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="form-group">
+          <label>Language (100% Offline, Lazy Downloaded)</label>
+          <div class="segmented-control" id="ocr-lang-select">
+            <button class="seg-btn active" data-value="eng+ben">English + বাংলা</button>
+            <button class="seg-btn" data-value="eng">English</button>
+            <button class="seg-btn" data-value="ben">বাংলা</button>
+          </div>
+        </div>
+        <div id="ocr-progress-wrap" class="ocr-progress-wrap hidden">
+          <div class="ocr-progress-bar"><div id="ocr-progress-fill" class="ocr-progress-fill"></div></div>
+          <span id="ocr-progress-label">Loading offline OCR…</span>
+        </div>
+        <textarea id="ocr-result-text" class="ocr-textarea" rows="7" placeholder="Tap Recognize Text to extract editable text from this page…"></textarea>
+        <div class="quality-warn-actions">
+          <button id="btn-ocr-copy" class="secondary-action-btn" disabled>Copy Text</button>
+          <button id="btn-ocr-run" class="primary-action-btn">Recognize Text</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: FULL BACKUP & RESTORE ==================== -->
+    <div id="modal-backup" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="backup-modal-title">
+      <div class="modal-sheet">
+        <div class="sheet-handle"></div>
+        <div class="modal-header">
+          <h3 id="backup-modal-title">Backup &amp; Restore</h3>
+          <button id="btn-backup-close" class="icon-btn" aria-label="Close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <p class="confirm-sheet-msg">Export all saved PDFs, raw scans, signatures, and OCR text into one single <code>.clearscan</code> file, or restore a backup without deleting existing documents.</p>
+        <div class="quality-warn-actions">
+          <button id="btn-backup-restore" class="secondary-action-btn">Restore File</button>
+          <button id="btn-backup-export" class="primary-action-btn">Export Backup</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Global Progress Overlay & Toast (with optional Undo) -->
     <div id="global-progress" class="global-progress hidden" role="status" aria-live="polite">
       <span class="progress-spinner"></span>
@@ -499,6 +653,7 @@
   <script src="./js/cv-engine.js"></script>
   <script src="./js/pdf-engine.js"></script>
   <script src="./js/storage.js"></script>
+  <script src="./js/ocr-engine.js"></script>
   <script src="./js/app.js"></script>
 </body>
 </html>

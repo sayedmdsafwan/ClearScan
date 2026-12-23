@@ -6,10 +6,28 @@ window.PDFEngine = (() => {
   'use strict';
 
   const QUALITY_MAP = {
-    small:    { jpeg: 0.58, maxPx: 1200 },
-    balanced: { jpeg: 0.80, maxPx: 1650 },
-    hd:       { jpeg: 0.93, maxPx: 2500 }
+    small:    { jpeg: 0.58, maxPx: 1200, bytesPerPageFactor: 0.32 },
+    medium:   { jpeg: 0.80, maxPx: 1750, bytesPerPageFactor: 0.64 },
+    balanced: { jpeg: 0.80, maxPx: 1750, bytesPerPageFactor: 0.64 },
+    original: { jpeg: 0.94, maxPx: 2500, bytesPerPageFactor: 1.05 },
+    hd:       { jpeg: 0.94, maxPx: 2500, bytesPerPageFactor: 1.05 }
   };
+
+  function estimatePDFSizeBytes(pageBlobSizes, quality = 'medium') {
+    const q = QUALITY_MAP[quality] || QUALITY_MAP.medium;
+    let total = 1800; // PDF header + catalog + xref overhead
+    for (const sz of pageBlobSizes) {
+      const base = sz > 0 ? sz : 280000;
+      total += Math.max(18000, Math.round(base * q.bytesPerPageFactor)) + 450;
+    }
+    return total;
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
 
   function dataUrlToUint8Array(dataUrl) {
     const base64 = dataUrl.split(',')[1];
@@ -72,10 +90,12 @@ window.PDFEngine = (() => {
     const pageObjId = 5 + i * 3;
 
     let pw, ph, drawX, drawY, drawW, drawH;
-    if (pageSize === 'a4') {
+    if (pageSize === 'a4' || pageSize === 'letter') {
       const isLandscape = iw > ih;
-      pw = isLandscape ? 841.89 : 595.28;
-      ph = isLandscape ? 595.28 : 841.89;
+      const baseW = pageSize === 'letter' ? 612 : 595.28;
+      const baseH = pageSize === 'letter' ? 792 : 841.89;
+      pw = isLandscape ? baseH : baseW;
+      ph = isLandscape ? baseW : baseH;
       const margin = 16;
       const availW = pw - margin * 2;
       const availH = ph - margin * 2;
@@ -253,5 +273,5 @@ window.PDFEngine = (() => {
     return new Blob(parts, { type: 'application/pdf' });
   }
 
-  return { generatePDF, generatePDFAsync };
+  return { generatePDF, generatePDFAsync, estimatePDFSizeBytes, formatBytes };
 })();

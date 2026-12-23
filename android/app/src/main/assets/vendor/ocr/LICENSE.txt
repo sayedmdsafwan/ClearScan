@@ -1,0 +1,16 @@
+ClearScan Offline OCR Runtime — Third-Party Licenses
+====================================================
+
+1. Tesseract.js (v5.1.1) — Apache License 2.0
+   Files: tesseract.min.js (~65 KB), worker.min.js (~121 KB)
+   Source: https://github.com/naptha/tesseract.js
+
+2. Tesseract.js-core (v5.1.1) — Apache License 2.0
+   File: tesseract-core-lstm.wasm.js (~3.76 MB)
+   Source: https://github.com/naptha/tesseract.js-core
+
+3. Tesseract tessdata_fast (eng, ben) — Apache License 2.0
+   Files: tessdata/eng.traineddata.gz (~1.87 MB), tessdata/ben.traineddata.gz (~535 KB)
+   Source: https://github.com/tesseract-ocr/tessdata_fast
+
+All components are 100% self-hosted, lazy-loaded on first OCR use, and cached offline locally.

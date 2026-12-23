@@ -12,9 +12,10 @@
   'use strict';
 
   const DB_NAME = 'ClearScanSessionDB';
-  const DB_VERSION = 2;
+  const DB_VERSION = 3;
   const DOCS_STORE = 'docs';
   const PAGES_STORE = 'pages';
+  const SIGS_STORE = 'signatures';
 
   let dbPromise = null;
 
@@ -48,6 +49,9 @@
           if (!pStore.indexNames.contains('docId')) {
             pStore.createIndex('docId', 'docId', { unique: false });
           }
+        }
+        if (!db.objectStoreNames.contains(SIGS_STORE)) {
+          db.createObjectStore(SIGS_STORE, { keyPath: 'id' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -203,6 +207,7 @@
           id: String(d.id),
           name: d.name || 'Untitled Scan',
           pageCount: d.pageCount || 0,
+          ocrText: d.ocrText || '',
           thumbDataUrl,
           createdAt: d.createdAt || Date.now(),
           updatedAt: d.updatedAt || Date.now()
@@ -239,6 +244,7 @@
         id: String(doc.id),
         name: doc.name || 'Untitled Scan',
         pageCount: doc.pageCount || 0,
+        ocrText: typeof doc.ocrText === 'string' ? doc.ocrText : (existing ? (existing.ocrText || '') : ''),
         thumbBlob,
         createdAt: doc.createdAt || (existing ? existing.createdAt : Date.now()),
         updatedAt: Date.now()
@@ -309,6 +315,9 @@
         brightness: page.brightness,
         contrast: page.contrast,
         flattenFolds: page.flattenFolds === true,
+        overlays: Array.isArray(page.overlays) ? page.overlays.map((o) => ({ ...o })) : [],
+        ocrText: typeof page.ocrText === 'string' ? page.ocrText : '',
+        finalSize: finalBlob ? finalBlob.size : 0,
         rawBlob,
         finalBlob,
         thumbBlob,
@@ -382,7 +391,10 @@
             filter: rec.filter === 'soft' ? 'lighten' : (rec.filter || 'magic'),
             brightness: rec.brightness || 0,
             contrast: rec.contrast || 0,
-            flattenFolds: rec.flattenFolds === true
+            flattenFolds: rec.flattenFolds === true,
+            overlays: Array.isArray(rec.overlays) ? rec.overlays : [],
+            ocrText: rec.ocrText || '',
+            finalSize: rec.finalSize || (rec.finalBlob ? rec.finalBlob.size : 0)
           });
         } catch (_) {
           // Skip corrupted record gracefully
@@ -471,6 +483,335 @@
     }
   }
 
+  // ==================== SIGNATURES & STAMPS STORE ====================
+  async function loadSignatures() {
+    try {
+      const db = await openDB();
+      const rows = await new Promise((resolve, reject) => {
+        const tx = db.transaction(SIGS_STORE, 'readonly');
+        const req = tx.objectStore(SIGS_STORE).getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+      });
+      rows.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      return rows;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  async function saveSignature(sig) {
+    try {
+      const db = await openDB();
+      const record = {
+        id: String(sig.id || `sig_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+        name: sig.name || 'Signature',
+        dataUrl: sig.dataUrl,
+        aspect: sig.aspect || 2.5,
+        createdAt: sig.createdAt || Date.now()
+      };
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(SIGS_STORE, 'readwrite');
+        tx.objectStore(SIGS_STORE).put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      return record;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function deleteSignature(id) {
+    try {
+      const db = await openDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(SIGS_STORE, 'readwrite');
+        tx.objectStore(SIGS_STORE).delete(String(id));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // ==================== OCR TEXT SYNC & MERGE DOCUMENTS ====================
+  async function savePageOcrText(docId, pageId, text) {
+    try {
+      const db = await openDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(PAGES_STORE, 'readwrite');
+        const store = tx.objectStore(PAGES_STORE);
+        const req = store.get(String(pageId));
+        req.onsuccess = () => {
+          if (req.result) {
+            req.result.ocrText = String(text || '');
+            store.put(req.result);
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+
+      // Aggregate OCR text onto parent document for instant Library search
+      const docPages = await new Promise((resolve) => {
+        const tx = db.transaction(PAGES_STORE, 'readonly');
+        const req = tx.objectStore(PAGES_STORE).index('docId').getAll(String(docId));
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => resolve([]);
+      });
+      const combined = docPages.map((p) => p.ocrText || '').filter(Boolean).join('\n');
+      await new Promise((resolve) => {
+        const tx = db.transaction(DOCS_STORE, 'readwrite');
+        const store = tx.objectStore(DOCS_STORE);
+        const req = store.get(String(docId));
+        req.onsuccess = () => {
+          if (req.result) {
+            req.result.ocrText = combined;
+            store.put(req.result);
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+      return combined;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  async function mergeDocuments(sourceDocIds, targetName) {
+    const db = await openDB();
+    const now = Date.now();
+    const newDocId = `doc_${now}_${Math.random().toString(36).slice(2, 6)}`;
+    const clonedPages = [];
+    let firstThumbBlob = null;
+    const ocrParts = [];
+
+    for (const srcId of sourceDocIds) {
+      const recs = await new Promise((resolve) => {
+        const tx = db.transaction(PAGES_STORE, 'readonly');
+        const req = tx.objectStore(PAGES_STORE).index('docId').getAll(String(srcId));
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => resolve([]);
+      });
+      recs.sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.updatedAt ?? 0) - (b.updatedAt ?? 0));
+      for (const r of recs) {
+        const idx = clonedPages.length;
+        if (!firstThumbBlob) firstThumbBlob = r.thumbBlob || r.finalBlob || null;
+        if (r.ocrText) ocrParts.push(r.ocrText);
+        clonedPages.push({
+          ...r,
+          id: `${now}_m${idx}_${Math.random().toString(36).slice(2, 6)}`,
+          docId: newDocId,
+          order: idx,
+          updatedAt: now
+        });
+      }
+    }
+
+    const docRecord = {
+      id: newDocId,
+      name: (targetName || '').trim() || `Merged_${now}`,
+      pageCount: clonedPages.length,
+      ocrText: ocrParts.join('\n'),
+      thumbBlob: firstThumbBlob,
+      createdAt: now,
+      updatedAt: now
+    };
+
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction([DOCS_STORE, PAGES_STORE], 'readwrite');
+      tx.objectStore(DOCS_STORE).put(docRecord);
+      const pStore = tx.objectStore(PAGES_STORE);
+      clonedPages.forEach((p) => pStore.put(p));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+
+    const thumbDataUrl = firstThumbBlob ? await blobToThumbDataUrl(firstThumbBlob, 360) : '';
+    return {
+      id: newDocId,
+      name: docRecord.name,
+      pageCount: docRecord.pageCount,
+      ocrText: docRecord.ocrText,
+      thumbDataUrl,
+      createdAt: now,
+      updatedAt: now
+    };
+  }
+
+  // ==================== SINGLE-FILE BINARY BACKUP & RESTORE (.clearscan) ====================
+  // Format: [4B magic "CSBK"][4B u32 version=1][4B u32 manifestLen][manifest UTF-8 JSON][raw binary blobs...]
+  async function exportFullBackup() {
+    const db = await openDB();
+    const [docs, pages, signatures] = await Promise.all([
+      new Promise((res, rej) => { const r = db.transaction(DOCS_STORE, 'readonly').objectStore(DOCS_STORE).getAll(); r.onsuccess = () => res(r.result || []); r.onerror = () => rej(r.error); }),
+      new Promise((res, rej) => { const r = db.transaction(PAGES_STORE, 'readonly').objectStore(PAGES_STORE).getAll(); r.onsuccess = () => res(r.result || []); r.onerror = () => rej(r.error); }),
+      new Promise((res, rej) => { const r = db.transaction(SIGS_STORE, 'readonly').objectStore(SIGS_STORE).getAll(); r.onsuccess = () => res(r.result || []); r.onerror = () => rej(r.error); })
+    ]);
+
+    const blobChunks = [];
+    let offset = 0;
+    function packBlob(blob) {
+      if (!(blob instanceof Blob) || blob.size === 0) return null;
+      const entry = { offset, length: blob.size, type: blob.type || 'image/jpeg' };
+      blobChunks.push(blob);
+      offset += blob.size;
+      return entry;
+    }
+
+    const manifest = {
+      app: 'ClearScan',
+      schema: 1,
+      exportedAt: Date.now(),
+      docs: docs.map((d) => ({
+        id: String(d.id),
+        name: d.name || 'Untitled Scan',
+        pageCount: d.pageCount || 0,
+        ocrText: d.ocrText || '',
+        createdAt: d.createdAt || Date.now(),
+        updatedAt: d.updatedAt || Date.now(),
+        thumb: packBlob(d.thumbBlob)
+      })),
+      pages: pages.map((p) => ({
+        id: String(p.id),
+        docId: String(p.docId),
+        order: p.order ?? 0,
+        corners: p.corners || [],
+        rotation: p.rotation || 0,
+        filter: p.filter || 'magic',
+        brightness: p.brightness || 0,
+        contrast: p.contrast || 0,
+        flattenFolds: p.flattenFolds === true,
+        overlays: Array.isArray(p.overlays) ? p.overlays : [],
+        ocrText: p.ocrText || '',
+        finalSize: p.finalSize || (p.finalBlob ? p.finalBlob.size : 0),
+        updatedAt: p.updatedAt || Date.now(),
+        raw: packBlob(p.rawBlob),
+        final: packBlob(p.finalBlob || p.warpedBlob),
+        thumb: packBlob(p.thumbBlob)
+      })),
+      signatures: signatures.map((s) => ({
+        id: String(s.id),
+        name: s.name || 'Signature',
+        dataUrl: s.dataUrl || '',
+        aspect: s.aspect || 2.5,
+        createdAt: s.createdAt || Date.now()
+      }))
+    };
+
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+    const header = new Uint8Array(12);
+    header[0] = 0x43; header[1] = 0x53; header[2] = 0x42; header[3] = 0x4B; // "CSBK"
+    const view = new DataView(header.buffer);
+    view.setUint32(4, 1, false); // version 1
+    view.setUint32(8, manifestBytes.length, false);
+
+    return new Blob([header, manifestBytes, ...blobChunks], { type: 'application/octet-stream' });
+  }
+
+  async function importFullBackup(fileBlob) {
+    if (!(fileBlob instanceof Blob) || fileBlob.size < 16) {
+      throw new Error('Invalid backup file');
+    }
+    const headerBuf = await fileBlob.slice(0, 12).arrayBuffer();
+    const hBytes = new Uint8Array(headerBuf);
+    if (hBytes[0] !== 0x43 || hBytes[1] !== 0x53 || hBytes[2] !== 0x42 || hBytes[3] !== 0x4B) {
+      throw new Error('Not a valid ClearScan backup file (.clearscan)');
+    }
+    const view = new DataView(headerBuf);
+    const version = view.getUint32(4, false);
+    const manifestLen = view.getUint32(8, false);
+    if (version !== 1 || manifestLen < 2 || 12 + manifestLen > fileBlob.size) {
+      throw new Error('Unsupported or corrupted backup file');
+    }
+
+    const manifestBuf = await fileBlob.slice(12, 12 + manifestLen).arrayBuffer();
+    const manifest = JSON.parse(new TextDecoder().decode(manifestBuf));
+    if (!manifest || manifest.app !== 'ClearScan' || !Array.isArray(manifest.docs) || !Array.isArray(manifest.pages)) {
+      throw new Error('Backup manifest validation failed');
+    }
+
+    const payloadStart = 12 + manifestLen;
+    function unpackBlob(ref) {
+      if (!ref || typeof ref.offset !== 'number' || typeof ref.length !== 'number' || ref.length <= 0) return null;
+      const start = payloadStart + ref.offset;
+      const end = start + ref.length;
+      if (start < payloadStart || end > fileBlob.size) return null;
+      return fileBlob.slice(start, end, ref.type || 'image/jpeg');
+    }
+
+    const db = await openDB();
+    let docsAdded = 0, pagesAdded = 0, sigsAdded = 0;
+
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction([DOCS_STORE, PAGES_STORE, SIGS_STORE], 'readwrite');
+      const dStore = tx.objectStore(DOCS_STORE);
+      const pStore = tx.objectStore(PAGES_STORE);
+      const sStore = tx.objectStore(SIGS_STORE);
+
+      for (const d of manifest.docs) {
+        dStore.put({
+          id: String(d.id),
+          name: String(d.name || 'Restored Scan').slice(0, 120),
+          pageCount: Number(d.pageCount) || 0,
+          ocrText: String(d.ocrText || ''),
+          thumbBlob: unpackBlob(d.thumb),
+          createdAt: Number(d.createdAt) || Date.now(),
+          updatedAt: Number(d.updatedAt) || Date.now()
+        });
+        docsAdded++;
+      }
+
+      for (const p of manifest.pages) {
+        const finalBlob = unpackBlob(p.final);
+        const rawBlob = unpackBlob(p.raw) || finalBlob;
+        if (!rawBlob && !finalBlob) continue;
+        pStore.put({
+          id: String(p.id),
+          docId: String(p.docId),
+          order: Number(p.order) || 0,
+          corners: Array.isArray(p.corners) && p.corners.length === 4 ? p.corners : [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }],
+          rotation: ((Number(p.rotation) || 0) % 360 + 360) % 360,
+          filter: String(p.filter || 'magic'),
+          brightness: Number(p.brightness) || 0,
+          contrast: Number(p.contrast) || 0,
+          flattenFolds: p.flattenFolds === true,
+          overlays: Array.isArray(p.overlays) ? p.overlays : [],
+          ocrText: String(p.ocrText || ''),
+          finalSize: finalBlob ? finalBlob.size : 0,
+          rawBlob,
+          finalBlob: finalBlob || rawBlob,
+          thumbBlob: unpackBlob(p.thumb),
+          updatedAt: Number(p.updatedAt) || Date.now()
+        });
+        pagesAdded++;
+      }
+
+      if (Array.isArray(manifest.signatures)) {
+        for (const s of manifest.signatures) {
+          if (!s || !s.dataUrl) continue;
+          sStore.put({
+            id: String(s.id),
+            name: String(s.name || 'Signature').slice(0, 80),
+            dataUrl: String(s.dataUrl),
+            aspect: Number(s.aspect) || 2.5,
+            createdAt: Number(s.createdAt) || Date.now()
+          });
+          sigsAdded++;
+        }
+      }
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+
+    return { docsAdded, pagesAdded, sigsAdded };
+  }
+
   root.ClearScanStore = {
     requestPersistence,
     releaseCanvas,
@@ -485,6 +826,13 @@
     syncPageOrder,
     deletePage,
     deleteDoc,
-    clearAll
+    clearAll,
+    loadSignatures,
+    saveSignature,
+    deleteSignature,
+    savePageOcrText,
+    mergeDocuments,
+    exportFullBackup,
+    importFullBackup
   };
 })(typeof window !== 'undefined' ? window : globalThis);
