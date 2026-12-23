@@ -38,6 +38,7 @@
           </div>
         </div>
         <div class="top-actions">
+          <button id="btn-lib-hd-mode" class="hd-mode-chip hidden" title="Native HD camera mode is on — tap to switch back to Live Camera">HD Cam</button>
           <button id="btn-lib-theme-toggle" class="icon-btn" title="Switch light or dark theme" aria-label="Switch light or dark theme">
             <svg class="icon-sun hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
             <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
@@ -120,6 +121,7 @@
           <span class="doc-title-sub" id="active-doc-sub">0 pages • 1 PDF</span>
         </button>
         <div class="top-actions">
+          <button id="btn-ws-hd-mode" class="hd-mode-chip hidden" title="Native HD camera mode is on — tap to switch back to Live Camera">HD Cam</button>
           <button id="btn-clear-all" class="icon-btn" title="Delete this document" aria-label="Delete this document">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
           </button>
@@ -181,7 +183,12 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
         <div class="cam-pill" id="cam-status-pill">Hold steady over document</div>
-        <button id="btn-camera-native" class="cam-text-btn" title="Open phone native camera">Native</button>
+        <div class="cam-top-right">
+          <button id="btn-camera-torch" class="cam-icon-btn hidden" aria-label="Toggle flash torch" title="Toggle torch">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          </button>
+          <button id="btn-camera-native" class="cam-text-btn" title="Use phone native camera in full HD">HD Mode</button>
+        </div>
       </div>
 
       <div class="camera-stage">
@@ -192,6 +199,13 @@
           <span class="corner tr"></span>
           <span class="corner bl"></span>
           <span class="corner br"></span>
+        </div>
+        <div id="cam-hd-banner" class="cam-hd-banner hidden" role="status">
+          <span id="cam-hd-banner-text">Low resolution detected. Switch to Native HD Mode?</span>
+          <div class="cam-hd-banner-actions">
+            <button id="btn-hd-banner-keep" class="cam-hd-btn secondary">Keep Live</button>
+            <button id="btn-hd-banner-use" class="cam-hd-btn primary">HD Mode</button>
+          </div>
         </div>
       </div>
 
@@ -392,6 +406,24 @@
           <li>Scroll down and tap <strong>Add to Home Screen</strong>.</li>
           <li>Tap <strong>Add</strong> — ClearScan opens full-screen, works 100% offline, and auto-updates automatically!</li>
         </ol>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: CAPTURE QUALITY WARNING (BLUR / DARK) ==================== -->
+    <div id="modal-quality-warn" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="quality-warn-title">
+      <div class="modal-sheet quality-sheet">
+        <div class="sheet-handle"></div>
+        <div class="quality-warn-body">
+          <img id="quality-warn-thumb" class="quality-warn-thumb" alt="Captured photo preview" />
+          <div class="quality-warn-text">
+            <h3 id="quality-warn-title">Photo looks blurry</h3>
+            <p id="quality-warn-detail">Hold steady in brighter light for crisp, readable text.</p>
+          </div>
+        </div>
+        <div class="quality-warn-actions">
+          <button id="btn-quality-use" class="secondary-action-btn">Use anyway</button>
+          <button id="btn-quality-retake" class="primary-action-btn">Retake</button>
+        </div>
       </div>
     </div>
 

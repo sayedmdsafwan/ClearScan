@@ -1,4 +1,4 @@
-const CACHE_NAME = 'clearscan-v1.0.2';
+const CACHE_NAME = 'clearscan-v1.2.1';
 const CORE_ASSETS = [
   './',
   './index.html',

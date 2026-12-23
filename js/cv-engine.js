@@ -754,8 +754,84 @@
     const ctx = tmp.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(sourceCanvas, 0, 0, w, h);
     const { data } = ctx.getImageData(0, 0, w, h);
+    tmp.width = 0;
+    tmp.height = 0;
 
     return detectCornersFromRGBA(data, w, h);
+  }
+
+  /**
+   * Capture quality check on downscaled RGBA data:
+   * - Variance of 3x3 Laplacian for blur/defocus detection
+   * - Mean & 85th-percentile luminance for darkness/underexposure detection
+   */
+  function analyzeCaptureQualityRGBA(data, w, h) {
+    const n = w * h;
+    if (w < 8 || h < 8) {
+      return { blurScore: 999, meanLuma: 200, p85Luma: 200, isBlurry: false, isDark: false };
+    }
+
+    const gray = new Float32Array(n);
+    const hist = new Uint32Array(256);
+    let sumL = 0;
+
+    for (let i = 0, p = 0; p < n; i += 4, p++) {
+      const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      gray[p] = l;
+      sumL += l;
+      hist[clamp(Math.round(l))]++;
+    }
+
+    const meanLuma = sumL / n;
+    let acc = 0, p85Luma = 0;
+    const target85 = n * 0.85;
+    for (let v = 0; v < 256; v++) {
+      acc += hist[v];
+      if (acc >= target85) { p85Luma = v; break; }
+    }
+
+    // 3x3 discrete Laplacian variance on interior pixels (skip 2px margin)
+    let lapSum = 0;
+    let lapSqSum = 0;
+    let count = 0;
+    for (let y = 2; y < h - 2; y++) {
+      const row = y * w;
+      for (let x = 2; x < w - 2; x++) {
+        const p = row + x;
+        const lap = 4 * gray[p] - gray[p - 1] - gray[p + 1] - gray[p - w] - gray[p + w];
+        lapSum += lap;
+        lapSqSum += lap * lap;
+        count++;
+      }
+    }
+
+    const meanLap = count > 0 ? lapSum / count : 0;
+    const blurScore = count > 0 ? Math.max(0, (lapSqSum / count) - meanLap * meanLap) : 999;
+
+    // Dark if overall scene is very dim OR even the brightest 15% (paper) is underexposed
+    const isDark = meanLuma < 52 || p85Luma < 95;
+    // Blurry if Laplacian variance on <=360px copy drops below threshold
+    const isBlurry = blurScore < 45;
+
+    return { blurScore, meanLuma, p85Luma, isBlurry, isDark };
+  }
+
+  function analyzeCaptureQuality(sourceCanvas) {
+    const maxDim = 360;
+    const scale = Math.min(1, maxDim / Math.max(sourceCanvas.width, sourceCanvas.height));
+    const w = Math.max(32, Math.round(sourceCanvas.width * scale));
+    const h = Math.max(32, Math.round(sourceCanvas.height * scale));
+
+    const tmp = document.createElement('canvas');
+    tmp.width = w;
+    tmp.height = h;
+    const ctx = tmp.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(sourceCanvas, 0, 0, w, h);
+    const { data } = ctx.getImageData(0, 0, w, h);
+    tmp.width = 0;
+    tmp.height = 0;
+
+    return analyzeCaptureQualityRGBA(data, w, h);
   }
 
   // ==================== HOMOGRAPHY PERSPECTIVE WARP ====================
@@ -796,7 +872,7 @@
     return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1];
   }
 
-  function warpPerspectiveRGBA(srcData, sw, sh, normCorners, maxOut = 1800) {
+  function warpPerspectiveRGBA(srcData, sw, sh, normCorners, maxOut = 2500) {
     const ordered = orderCorners(normCorners);
     const srcPts = ordered.map((p) => ({ x: p.x * (sw - 1), y: p.y * (sh - 1) }));
 
@@ -1158,7 +1234,7 @@
     return out;
   }
 
-  function warpPerspective(sourceCanvas, normCorners, maxOut = 1800, options = {}) {
+  function warpPerspective(sourceCanvas, normCorners, maxOut = 2500, options = {}) {
     const sw = sourceCanvas.width;
     const sh = sourceCanvas.height;
     const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
@@ -1601,12 +1677,22 @@
   }
 
   function rotateCanvas90(sourceCanvas) {
+    return rotateCanvas(sourceCanvas, 90);
+  }
+
+  function rotateCanvas(sourceCanvas, degrees) {
+    const deg = ((degrees % 360) + 360) % 360;
     const out = document.createElement('canvas');
-    out.width = sourceCanvas.height;
-    out.height = sourceCanvas.width;
+    const swap = deg === 90 || deg === 270;
+    out.width = swap ? sourceCanvas.height : sourceCanvas.width;
+    out.height = swap ? sourceCanvas.width : sourceCanvas.height;
     const ctx = out.getContext('2d');
+    if (deg === 0) {
+      ctx.drawImage(sourceCanvas, 0, 0);
+      return out;
+    }
     ctx.translate(out.width / 2, out.height / 2);
-    ctx.rotate(Math.PI / 2);
+    ctx.rotate((deg * Math.PI) / 180);
     ctx.drawImage(sourceCanvas, -sourceCanvas.width / 2, -sourceCanvas.height / 2);
     return out;
   }
@@ -1614,12 +1700,15 @@
   const api = {
     detectDocumentCorners,
     detectCornersFromRGBA,
+    analyzeCaptureQuality,
+    analyzeCaptureQualityRGBA,
     warpPerspective,
     warpPerspectiveRGBA,
     straightenBowedBordersRGBA,
     flattenFoldsRGBA,
     applyFilter,
     applyFilterToRGBA,
+    rotateCanvas,
     rotateCanvas90,
     orderCorners
   };

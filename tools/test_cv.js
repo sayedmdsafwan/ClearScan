@@ -207,5 +207,55 @@ console.log(`Red stamp vivid       : ${redVivid ? 'PASS' : 'FAIL'}`);
 
 if (!(paperClean && inkCrisp && pencilPreserved && blueVivid && redVivid)) allPassed = false;
 
+console.log('\n=== 3. CAPTURE QUALITY (BLUR & DARKNESS) TESTS ===');
+// Sharp document scene
+const sharpScene = makeScene(280, 360, cases[0].truth, { bgType: 'wood' });
+const qSharp = CV.analyzeCaptureQualityRGBA(sharpScene, 280, 360);
+
+// Heavily blurred version (repeated 3x3 box blur)
+function blurRGBA(src, w, h, passes = 5) {
+  let cur = new Uint8ClampedArray(src);
+  let nxt = new Uint8ClampedArray(src.length);
+  for (let pass = 0; pass < passes; pass++) {
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        for (let c = 0; c < 3; c++) {
+          let sum = 0;
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              sum += cur[((y + dy) * w + (x + dx)) * 4 + c];
+            }
+          }
+          nxt[(y * w + x) * 4 + c] = Math.round(sum / 9);
+        }
+        nxt[(y * w + x) * 4 + 3] = 255;
+      }
+    }
+    const tmp = cur; cur = nxt; nxt = tmp;
+  }
+  return cur;
+}
+const blurryScene = blurRGBA(sharpScene, 280, 360, 8);
+const qBlurry = CV.analyzeCaptureQualityRGBA(blurryScene, 280, 360);
+
+// Very dark scene
+const darkScene = new Uint8ClampedArray(sharpScene.length);
+for (let i = 0; i < sharpScene.length; i += 4) {
+  darkScene[i] = Math.round(sharpScene[i] * 0.22);
+  darkScene[i + 1] = Math.round(sharpScene[i + 1] * 0.22);
+  darkScene[i + 2] = Math.round(sharpScene[i + 2] * 0.22);
+  darkScene[i + 3] = 255;
+}
+const qDark = CV.analyzeCaptureQualityRGBA(darkScene, 280, 360);
+
+const sharpOk = !qSharp.isBlurry && !qSharp.isDark;
+const blurOk = qBlurry.isBlurry;
+const darkOk = qDark.isDark;
+console.log(`Sharp scene  : blurScore=${qSharp.blurScore.toFixed(1)}, meanL=${qSharp.meanLuma.toFixed(1)}, p85=${qSharp.p85Luma} -> ${sharpOk ? 'PASS' : 'FAIL'}`);
+console.log(`Blurry scene : blurScore=${qBlurry.blurScore.toFixed(1)}, isBlurry=${qBlurry.isBlurry} -> ${blurOk ? 'PASS' : 'FAIL'}`);
+console.log(`Dark scene   : meanL=${qDark.meanLuma.toFixed(1)}, p85=${qDark.p85Luma}, isDark=${qDark.isDark} -> ${darkOk ? 'PASS' : 'FAIL'}`);
+
+if (!(sharpOk && blurOk && darkOk)) allPassed = false;
+
 console.log('\nOVERALL:', allPassed ? 'ALL TESTS PASSED' : 'SOME TESTS FAILED');
 process.exit(allPassed ? 0 : 1);

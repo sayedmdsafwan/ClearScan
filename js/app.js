@@ -1,13 +1,17 @@
 /**
- * ClearScan Studio Controller v1.0.2
- * - Multi-Document PDF Library (keep multiple grouped PDFs saved on-device via IndexedDB)
- * - Auto-updating PWA Service Worker (zero reinstall on iPhone)
- * - 60fps Corner + Edge-Midpoint Cropper with Smart Auto-Flipping Magnifier Loupe
- * - Live Filter Thumbnail Strip + Fold Dewarp + Fast Preview + Before/After Compare
- * - Batch "Auto All" Fast-Scan + Single-PDF Grouping + PDF & JPG Export
+ * ClearScan Studio Controller v1.2
+ * - High-res capture (3840x2160 ideal, ImageCapture.takePhoto, Native HD Mode fallback)
+ * - Continuous focus & torch (capability-gated) + Laplacian blur & darkness check
+ * - Immutable raw photo storage (<=3500px, JPEG 0.95) & raw-first non-destructive crop/rotate/filter
+ * - 2500px perspective warp + aggressive canvas memory release for 10+ page iPhone stability
  */
 (() => {
   'use strict';
+
+  const MAX_RAW_SIDE = 3500;
+  const RAW_JPEG_QUALITY = 0.95;
+  const MAX_WARP_SIDE = 2500;
+  const HD_MODE_KEY = 'clearscan_hd_mode';
 
   const FILTER_LABELS = {
     magic: 'Magic',
@@ -21,10 +25,13 @@
   const state = {
     docs: [], // [{ id, name, pageCount, thumbDataUrl, createdAt, updatedAt }]
     activeDocId: null,
-    pages: [], // pages belonging to activeDocId
+    pages: [], // lightweight metadata + thumbDataUrl (blobs live in IndexedDB; no retained full-res canvases)
     editingIndex: -1,
-    pendingQueue: [],
+    pendingQueue: [], // [{ rawBlob }]
+    currentRawBlob: null,
+    currentBaseRawCanvas: null,
     currentRawCanvas: null,
+    currentRotation: 0,
     currentCorners: null,
     currentDetected: false,
     currentWarpedCanvas: null,
@@ -35,6 +42,10 @@
     currentFlattenFolds: true,
     isComparing: false,
     cameraStream: null,
+    cameraTrack: null,
+    torchOn: false,
+    isCapturing: false,
+    hdBannerDismissed: false,
     camCapturedCount: 0,
     exportFormat: 'pdf',
     exportPageSize: 'a4',
@@ -170,17 +181,48 @@
     toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
   }
 
-  // ==================== IMAGE LOADING ====================
-  function fileToCanvas(file) {
+  // ==================== IMAGE LOADING & CANVAS MEMORY MANAGEMENT ====================
+  function releaseCanvas(c) {
+    if (!c) return;
+    try {
+      c.width = 0;
+      c.height = 0;
+    } catch (_) {}
+  }
+
+  function releaseEditorCanvases(clearDisplay = false) {
+    if (state.currentPreviewCanvas && state.currentPreviewCanvas !== state.currentWarpedCanvas) {
+      releaseCanvas(state.currentPreviewCanvas);
+    }
+    releaseCanvas(state.currentWarpedCanvas);
+    if (state.currentRawCanvas && state.currentRawCanvas !== state.currentBaseRawCanvas) {
+      releaseCanvas(state.currentRawCanvas);
+    }
+    releaseCanvas(state.currentBaseRawCanvas);
+    state.currentPreviewCanvas = null;
+    state.currentWarpedCanvas = null;
+    state.currentRawCanvas = null;
+    state.currentBaseRawCanvas = null;
+    state.currentRawBlob = null;
+    state.currentRotation = 0;
+
+    if (clearDisplay) {
+      releaseCanvas($('crop-canvas'));
+      releaseCanvas($('filter-canvas'));
+    }
+  }
+
+  function blobToCanvasWithMeta(blob, maxSide = MAX_RAW_SIDE) {
     return new Promise((resolve, reject) => {
-      const url = URL.createObjectURL(file);
+      const url = URL.createObjectURL(blob);
       const img = new Image();
       img.onload = () => {
         URL.revokeObjectURL(url);
-        const maxSide = 2200;
-        let w = img.naturalWidth;
-        let h = img.naturalHeight;
-        if (Math.max(w, h) > maxSide) {
+        const origW = img.naturalWidth;
+        const origH = img.naturalHeight;
+        let w = origW;
+        let h = origH;
+        if (maxSide > 0 && Math.max(w, h) > maxSide) {
           const s = maxSide / Math.max(w, h);
           w = Math.round(w * s);
           h = Math.round(h * s);
@@ -189,13 +231,48 @@
         c.width = w;
         c.height = h;
         c.getContext('2d').drawImage(img, 0, 0, w, h);
-        resolve(c);
+        resolve({ canvas: c, origW, origH });
       };
       img.onerror = (err) => {
         URL.revokeObjectURL(url);
         reject(err);
       };
       img.src = url;
+    });
+  }
+
+  function fileToCanvas(file, maxSide = MAX_RAW_SIDE) {
+    return blobToCanvasWithMeta(file, maxSide).then((r) => r.canvas);
+  }
+
+  function canvasToJpgBlob(canvas, quality = 0.89, maxSide = 0) {
+    if (window.ClearScanStore && ClearScanStore.canvasToBlob) {
+      return ClearScanStore.canvasToBlob(canvas, quality, maxSide);
+    }
+    return new Promise((resolve) => {
+      let target = canvas;
+      let createdTemp = false;
+      if (maxSide > 0 && Math.max(canvas.width, canvas.height) > maxSide) {
+        const s = maxSide / Math.max(canvas.width, canvas.height);
+        target = document.createElement('canvas');
+        target.width = Math.max(32, Math.round(canvas.width * s));
+        target.height = Math.max(32, Math.round(canvas.height * s));
+        target.getContext('2d').drawImage(canvas, 0, 0, target.width, target.height);
+        createdTemp = true;
+      }
+      const finish = (b) => {
+        if (createdTemp) releaseCanvas(target);
+        resolve(b);
+      };
+      if (target.toBlob) {
+        target.toBlob(finish, 'image/jpeg', quality);
+      } else {
+        const dataUrl = target.toDataURL('image/jpeg', quality);
+        const bin = atob(dataUrl.split(',')[1]);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        finish(new Blob([bytes], { type: 'image/jpeg' }));
+      }
     });
   }
 
@@ -209,6 +286,78 @@
     out.getContext('2d').drawImage(canvas, 0, 0, out.width, out.height);
     return out;
   }
+
+  function makeThumbDataUrl(canvas, maxSide = 360, quality = 0.74) {
+    const copy = makeDownscaledCopy(canvas, maxSide);
+    const url = copy.toDataURL('image/jpeg', quality);
+    if (copy !== canvas) releaseCanvas(copy);
+    return url;
+  }
+
+  function rotateCornersCW(corners) {
+    const rotated = corners.map((p) => ({
+      x: Math.max(0, Math.min(1, 1 - p.y)),
+      y: Math.max(0, Math.min(1, p.x))
+    }));
+    return CVEngine.orderCorners(rotated);
+  }
+
+  function rebuildRotatedRawCanvas() {
+    if (state.currentRawCanvas && state.currentRawCanvas !== state.currentBaseRawCanvas) {
+      releaseCanvas(state.currentRawCanvas);
+    }
+    if (!state.currentBaseRawCanvas) {
+      state.currentRawCanvas = null;
+      return;
+    }
+    state.currentRawCanvas = state.currentRotation === 0
+      ? state.currentBaseRawCanvas
+      : CVEngine.rotateCanvas(state.currentBaseRawCanvas, state.currentRotation);
+  }
+
+  async function getPageBlobs(page) {
+    if (window.ClearScanStore) {
+      const stored = await ClearScanStore.loadPageBlobs(page.id);
+      if (stored && (stored.rawBlob || stored.finalBlob)) return stored;
+    }
+    return {
+      rawBlob: page._fallbackRawBlob || null,
+      finalBlob: page._fallbackFinalBlob || null,
+      thumbBlob: null
+    };
+  }
+
+  // ==================== HD MODE PREFERENCE ====================
+  function getHdModePref() {
+    try {
+      return localStorage.getItem(HD_MODE_KEY);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function setHdModePref(val) {
+    try {
+      if (val === null) localStorage.removeItem(HD_MODE_KEY);
+      else localStorage.setItem(HD_MODE_KEY, val);
+    } catch (_) {}
+    syncHdModeChips();
+  }
+
+  function syncHdModeChips() {
+    const isHd = getHdModePref() === '1';
+    $('btn-lib-hd-mode').classList.toggle('hidden', !isHd);
+    $('btn-ws-hd-mode').classList.toggle('hidden', !isHd);
+  }
+
+  function disableHdModeFromChip() {
+    setHdModePref('0');
+    showToast('Switched back to Live Camera');
+  }
+
+  $('btn-lib-hd-mode').addEventListener('click', disableHdModeFromChip);
+  $('btn-ws-hd-mode').addEventListener('click', disableHdModeFromChip);
+  syncHdModeChips();
 
   // ==================== MULTI-DOCUMENT LIBRARY ====================
   function makeDefaultDocName() {
@@ -258,23 +407,26 @@
     return doc;
   }
 
-  async function syncActiveDocMeta() {
+  async function syncActiveDocMeta(coverSource = null) {
     const doc = getActiveDoc();
     if (!doc) return;
     doc.pageCount = state.pages.length;
     doc.updatedAt = Date.now();
-    const firstCanvas = state.pages.length > 0 ? state.pages[0].finalCanvas : null;
-    if (firstCanvas) {
-      try {
-        doc.thumbDataUrl = makeDownscaledCopy(firstCanvas, 320).toDataURL('image/jpeg', 0.72);
-      } catch (_) {}
+    let firstSource = coverSource;
+    if (state.pages.length > 0) {
+      doc.thumbDataUrl = state.pages[0].thumbDataUrl || doc.thumbDataUrl || '';
+      if (!firstSource && window.ClearScanStore) {
+        const b = await getPageBlobs(state.pages[0]);
+        firstSource = b.thumbBlob || b.finalBlob || null;
+      }
     } else {
       doc.thumbDataUrl = '';
+      firstSource = null;
     }
     // Keep most-recently updated document at the top
     state.docs.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     if (window.ClearScanStore) {
-      await ClearScanStore.saveDocMeta(doc, firstCanvas);
+      await ClearScanStore.saveDocMeta(doc, firstSource);
     }
   }
 
@@ -286,7 +438,8 @@
       state.pages = await ClearScanStore.loadDocPages(doc.id);
       if (doc.pageCount !== state.pages.length) {
         doc.pageCount = state.pages.length;
-        ClearScanStore.saveDocMeta(doc, state.pages[0] ? state.pages[0].finalCanvas : null);
+        const firstBlobs = state.pages[0] ? await getPageBlobs(state.pages[0]) : null;
+        ClearScanStore.saveDocMeta(doc, firstBlobs ? (firstBlobs.thumbBlob || firstBlobs.finalBlob) : null);
       }
     }
     renderWorkspace();
@@ -475,7 +628,7 @@
       thumbWrap.onclick = () => editExistingPage(idx);
 
       const img = document.createElement('img');
-      img.src = page.finalCanvas.toDataURL('image/jpeg', 0.72);
+      img.src = page.thumbDataUrl || '';
       img.alt = `Page ${idx + 1}`;
 
       const badge = document.createElement('span');
@@ -557,6 +710,44 @@
     if (state.activeDocId) removeDocument(state.activeDocId);
   });
 
+  // ==================== CAPTURE QUALITY WARNING (BLUR / DARKNESS) ====================
+  let qualityWarnResolver = null;
+
+  function promptQualityWarning(canvas, quality) {
+    return new Promise((resolve) => {
+      qualityWarnResolver = resolve;
+      $('quality-warn-thumb').src = makeThumbDataUrl(canvas, 220, 0.72);
+
+      let title = 'Check photo quality';
+      let detail = 'You can retake for sharper text or continue anyway.';
+      if (quality.isBlurry && quality.isDark) {
+        title = 'Photo looks blurry & dark';
+        detail = 'Move to brighter light and hold steady before tapping capture.';
+      } else if (quality.isBlurry) {
+        title = 'Photo looks blurry';
+        detail = 'Hold steady and let the camera focus so small text stays crisp.';
+      } else if (quality.isDark) {
+        title = 'Photo looks too dark';
+        detail = 'Add light or turn on the torch for cleaner shadows and white paper.';
+      }
+
+      $('quality-warn-title').textContent = title;
+      $('quality-warn-detail').textContent = detail;
+      $('modal-quality-warn').classList.remove('hidden');
+    });
+  }
+
+  function resolveQualityWarning(useAnyway) {
+    $('modal-quality-warn').classList.add('hidden');
+    $('quality-warn-thumb').removeAttribute('src');
+    const cb = qualityWarnResolver;
+    qualityWarnResolver = null;
+    if (cb) cb(useAnyway);
+  }
+
+  $('btn-quality-retake').addEventListener('click', () => resolveQualityWarning(false));
+  $('btn-quality-use').addEventListener('click', () => resolveQualityWarning(true));
+
   // ==================== GALLERY & NATIVE CAMERA INPUT ====================
   $('btn-import-gallery').addEventListener('click', () => $('input-gallery').click());
   $('btn-cam-gallery').addEventListener('click', () => {
@@ -572,30 +763,75 @@
     showToast(`Loading ${files.length} image${files.length > 1 ? 's' : ''}…`);
     for (const f of files) {
       try {
-        const canvas = await fileToCanvas(f);
-        state.pendingQueue.push(canvas);
+        const canvas = await fileToCanvas(f, MAX_RAW_SIDE);
+        const rawBlob = await canvasToJpgBlob(canvas, RAW_JPEG_QUALITY, MAX_RAW_SIDE);
+        releaseCanvas(canvas);
+        if (rawBlob) state.pendingQueue.push({ rawBlob });
       } catch (_) {}
     }
-    processNextInQueue();
+    await processNextInQueue();
   });
 
   $('input-native-camera').addEventListener('change', async (e) => {
     const file = e.target.files && e.target.files[0];
     e.target.value = '';
     if (!file) return;
+    let canvas = null;
     try {
-      const canvas = await fileToCanvas(file);
-      state.pendingQueue.push(canvas);
-      processNextInQueue();
+      canvas = await fileToCanvas(file, MAX_RAW_SIDE);
+      const q = CVEngine.analyzeCaptureQuality(canvas);
+      if (q.isBlurry || q.isDark) {
+        const keep = await promptQualityWarning(canvas, q);
+        if (!keep) {
+          releaseCanvas(canvas);
+          $('input-native-camera').click();
+          return;
+        }
+      }
+      const rawBlob = await canvasToJpgBlob(canvas, RAW_JPEG_QUALITY, MAX_RAW_SIDE);
+      releaseCanvas(canvas);
+      canvas = null;
+      if (rawBlob) {
+        state.pendingQueue.push({ rawBlob });
+        await processNextInQueue();
+      }
     } catch (_) {
+      releaseCanvas(canvas);
       showToast('Could not read photo');
     }
   });
 
-  // ==================== LIVE CAMERA ====================
-  async function openCamera() {
+  // ==================== LIVE CAMERA (4K IDEAL + IMAGECAPTURE + TORCH + FOCUS) ====================
+  function grabVideoFrameCanvas(video, maxSide = MAX_RAW_SIDE) {
+    let w = video.videoWidth;
+    let h = video.videoHeight;
+    if (maxSide > 0 && Math.max(w, h) > maxSide) {
+      const s = maxSide / Math.max(w, h);
+      w = Math.round(w * s);
+      h = Math.round(h * s);
+    }
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    c.getContext('2d').drawImage(video, 0, 0, w, h);
+    return c;
+  }
+
+  function showHdOfferBanner(w, h) {
+    $('cam-hd-banner-text').textContent = `Camera frame is ${w}×${h}. Switch to Native HD Mode for sharper text?`;
+    $('cam-hd-banner').classList.remove('hidden');
+  }
+
+  async function openCamera(forceLive = false) {
     state.camCapturedCount = 0;
+    state.isCapturing = false;
     updateCamBadge();
+
+    // Respect remembered HD Mode preference unless explicitly forcing live view
+    if (!forceLive && getHdModePref() === '1') {
+      $('input-native-camera').click();
+      return;
+    }
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       $('input-native-camera').click();
@@ -606,12 +842,33 @@
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 }
+          width: { ideal: 3840 },
+          height: { ideal: 2160 }
         },
         audio: false
       });
       state.cameraStream = stream;
+      const track = stream.getVideoTracks()[0] || null;
+      state.cameraTrack = track;
+      state.torchOn = false;
+
+      // Feature-detect continuous focus and torch via track.getCapabilities()
+      let supportsTorch = false;
+      if (track && typeof track.getCapabilities === 'function') {
+        try {
+          const caps = track.getCapabilities() || {};
+          if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous') && typeof track.applyConstraints === 'function') {
+            track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+          }
+          supportsTorch = Boolean(caps.torch);
+        } catch (_) {}
+      }
+
+      const torchBtn = $('btn-camera-torch');
+      torchBtn.classList.toggle('hidden', !supportsTorch);
+      torchBtn.classList.remove('torch-on');
+      $('cam-hd-banner').classList.add('hidden');
+
       const video = $('camera-video');
       video.srcObject = stream;
       await video.play();
@@ -623,12 +880,32 @@
   }
 
   function stopCamera() {
+    if (state.torchOn && state.cameraTrack && typeof state.cameraTrack.applyConstraints === 'function') {
+      state.cameraTrack.applyConstraints({ advanced: [{ torch: false }] }).catch(() => {});
+    }
     if (state.cameraStream) {
       state.cameraStream.getTracks().forEach((t) => t.stop());
       state.cameraStream = null;
     }
+    state.cameraTrack = null;
+    state.torchOn = false;
+    state.isCapturing = false;
+    $('btn-camera-torch').classList.add('hidden');
+    $('btn-camera-torch').classList.remove('torch-on');
+    $('cam-hd-banner').classList.add('hidden');
     $('camera-video').srcObject = null;
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && state.cameraStream) {
+      stopCamera();
+      if (state.activeView === 'camera') {
+        if (state.pendingQueue.length > 0) processNextInQueue();
+        else if (state.activeDocId) { renderWorkspace(); showView('workspace'); }
+        else { renderLibrary(); showView('library'); }
+      }
+    }
+  });
 
   function updateCamBadge() {
     const has = state.camCapturedCount > 0;
@@ -637,7 +914,7 @@
     $('cam-captured-count').textContent = state.camCapturedCount;
   }
 
-  $('btn-open-camera').addEventListener('click', openCamera);
+  $('btn-open-camera').addEventListener('click', () => openCamera(false));
   $('btn-camera-close').addEventListener('click', () => {
     stopCamera();
     if (state.pendingQueue.length > 0) processNextInQueue();
@@ -645,30 +922,114 @@
     else { renderLibrary(); showView('library'); }
   });
 
+  $('btn-camera-torch').addEventListener('click', async () => {
+    const track = state.cameraTrack;
+    if (!track || typeof track.applyConstraints !== 'function') return;
+    const next = !state.torchOn;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: next }] });
+      state.torchOn = next;
+      $('btn-camera-torch').classList.toggle('torch-on', next);
+    } catch (_) {
+      showToast('Torch unavailable on this camera');
+    }
+  });
+
   $('btn-camera-native').addEventListener('click', () => {
+    setHdModePref('1');
     stopCamera();
     if (state.activeDocId) showView('workspace');
     else showView('library');
     $('input-native-camera').click();
   });
 
-  $('btn-shutter').addEventListener('click', () => {
+  $('btn-hd-banner-use').addEventListener('click', () => {
+    setHdModePref('1');
+    stopCamera();
+    if (state.activeDocId) showView('workspace');
+    else showView('library');
+    showToast('HD Mode saved — tap HD Cam anytime to switch back');
+    $('input-native-camera').click();
+  });
+
+  $('btn-hd-banner-keep').addEventListener('click', () => {
+    setHdModePref('0');
+    state.hdBannerDismissed = true;
+    $('cam-hd-banner').classList.add('hidden');
+    showToast('Keeping Live Camera');
+  });
+
+  $('btn-shutter').addEventListener('click', async () => {
     const video = $('camera-video');
-    if (!video.videoWidth) return;
+    if (state.isCapturing || !video.videoWidth) return;
+    state.isCapturing = true;
 
     // Tactile camera shutter flash
     const flash = $('camera-flash');
     flash.classList.add('flash');
     requestAnimationFrame(() => requestAnimationFrame(() => flash.classList.remove('flash')));
 
-    const c = document.createElement('canvas');
-    c.width = video.videoWidth;
-    c.height = video.videoHeight;
-    c.getContext('2d').drawImage(video, 0, 0);
-    state.pendingQueue.push(c);
-    state.camCapturedCount++;
-    updateCamBadge();
-    showToast(`Captured page ${state.camCapturedCount}`);
+    let rawCanvas = null;
+    try {
+      let origW = 0;
+      let origH = 0;
+
+      // Prefer ImageCapture.takePhoto() for full-sensor resolution when supported
+      if (state.cameraTrack && typeof window.ImageCapture === 'function') {
+        try {
+          const ic = new window.ImageCapture(state.cameraTrack);
+          if (typeof ic.takePhoto === 'function') {
+            const photoBlob = await ic.takePhoto();
+            const decoded = await blobToCanvasWithMeta(photoBlob, MAX_RAW_SIDE);
+            rawCanvas = decoded.canvas;
+            origW = decoded.origW;
+            origH = decoded.origH;
+          }
+        } catch (_) {
+          // Graceful fallback to live video frame
+        }
+      }
+
+      if (!rawCanvas) {
+        origW = video.videoWidth;
+        origH = video.videoHeight;
+        rawCanvas = grabVideoFrameCanvas(video, MAX_RAW_SIDE);
+      }
+
+      // Offer Native HD Mode if frame long side is under 2500px and user hasn't decided yet
+      if (Math.max(origW, origH) < 2500 && getHdModePref() === null && !state.hdBannerDismissed) {
+        showHdOfferBanner(origW, origH);
+      }
+
+      // Blur (Laplacian variance) & darkness quality check
+      const quality = CVEngine.analyzeCaptureQuality(rawCanvas);
+      if (quality.isBlurry || quality.isDark) {
+        const keep = await promptQualityWarning(rawCanvas, quality);
+        if (!keep) {
+          releaseCanvas(rawCanvas);
+          rawCanvas = null;
+          state.isCapturing = false;
+          return;
+        }
+      }
+
+      // Store immutable raw JPEG 0.95 (max 3500px) once and release canvas immediately
+      const rawBlob = await canvasToJpgBlob(rawCanvas, RAW_JPEG_QUALITY, MAX_RAW_SIDE);
+      releaseCanvas(rawCanvas);
+      rawCanvas = null;
+
+      if (rawBlob) {
+        state.pendingQueue.push({ rawBlob });
+        state.camCapturedCount++;
+        updateCamBadge();
+        showToast(`Captured page ${state.camCapturedCount}`);
+      }
+    } catch (_) {
+      releaseCanvas(rawCanvas);
+      showToast('Capture failed — try again');
+    } finally {
+      state.isCapturing = false;
+    }
   });
 
   $('btn-cam-done').addEventListener('click', () => {
@@ -676,8 +1037,10 @@
     processNextInQueue();
   });
 
-  // ==================== QUEUE & EDIT FLOW ====================
-  function processNextInQueue() {
+  // ==================== QUEUE & EDIT FLOW (RAW-FIRST, NON-DESTRUCTIVE) ====================
+  async function processNextInQueue() {
+    releaseEditorCanvases(true);
+
     if (state.pendingQueue.length === 0) {
       if (state.activeDocId) {
         renderWorkspace();
@@ -688,30 +1051,61 @@
       }
       return;
     }
+
     ensureActiveDoc();
     state.editingIndex = -1;
-    state.currentRawCanvas = state.pendingQueue.shift();
-    const res = CVEngine.detectDocumentCorners(state.currentRawCanvas);
-    state.currentCorners = res.corners;
-    state.currentDetected = res.detected;
-    state.currentFilter = 'magic';
-    state.currentBrightness = 0;
-    state.currentContrast = 0;
-    state.currentFlattenFolds = true;
-    openCropView();
+    const nextItem = state.pendingQueue.shift();
+    const rawBlob = nextItem.rawBlob;
+    state.currentRawBlob = rawBlob;
+    state.currentRotation = 0;
+
+    try {
+      const decoded = await blobToCanvasWithMeta(rawBlob, MAX_RAW_SIDE);
+      state.currentBaseRawCanvas = decoded.canvas;
+      state.currentRawCanvas = state.currentBaseRawCanvas;
+      const res = CVEngine.detectDocumentCorners(state.currentRawCanvas);
+      state.currentCorners = res.corners;
+      state.currentDetected = res.detected;
+      state.currentFilter = 'magic';
+      state.currentBrightness = 0;
+      state.currentContrast = 0;
+      state.currentFlattenFolds = true;
+      openCropView();
+    } catch (_) {
+      showToast('Could not open photo');
+      await processNextInQueue();
+    }
   }
 
-  function editExistingPage(idx) {
+  async function editExistingPage(idx) {
     const page = state.pages[idx];
-    state.editingIndex = idx;
-    state.currentRawCanvas = page.rawCanvas;
-    state.currentCorners = page.corners.map((p) => ({ ...p }));
-    state.currentDetected = true;
-    state.currentFilter = page.filter;
-    state.currentBrightness = page.brightness;
-    state.currentContrast = page.contrast;
-    state.currentFlattenFolds = page.flattenFolds !== false;
-    openCropView();
+    if (!page) return;
+    releaseEditorCanvases(true);
+
+    const blobs = await getPageBlobs(page);
+    if (!blobs.rawBlob) {
+      showToast('Original photo unavailable');
+      return;
+    }
+
+    try {
+      state.editingIndex = idx;
+      state.currentRawBlob = blobs.rawBlob;
+      state.currentRotation = ((page.rotation || 0) % 360 + 360) % 360;
+      const decoded = await blobToCanvasWithMeta(blobs.rawBlob, MAX_RAW_SIDE);
+      state.currentBaseRawCanvas = decoded.canvas;
+      rebuildRotatedRawCanvas();
+      state.currentCorners = page.corners.map((p) => ({ ...p }));
+      state.currentDetected = true;
+      state.currentFilter = page.filter;
+      state.currentBrightness = page.brightness;
+      state.currentContrast = page.contrast;
+      state.currentFlattenFolds = page.flattenFolds !== false;
+      openCropView();
+    } catch (_) {
+      releaseEditorCanvases(true);
+      showToast('Could not load page');
+    }
   }
 
   // ==================== 60FPS 4-CORNER + EDGE-MIDPOINT CROPPER ====================
@@ -977,6 +1371,7 @@
 
   $('btn-crop-cancel').addEventListener('click', () => {
     state.pendingQueue = [];
+    releaseEditorCanvases(true);
     if (state.activeDocId && state.pages.length > 0) {
       renderWorkspace();
       showView('workspace');
@@ -1003,41 +1398,78 @@
     showToast(res.detected ? 'Corners auto-detected' : 'Could not lock border — adjust manually');
   });
 
-  // Batch Auto-Scan All queued pages with Auto-Crop + Balanced Magic Color!
-  $('btn-crop-batch-auto').addEventListener('click', () => {
-    const batch = [{ raw: state.currentRawCanvas, corners: state.currentCorners }];
+  // Batch Auto-Scan All queued pages sequentially (1 canvas alive at a time for iOS RAM safety!)
+  $('btn-crop-batch-auto').addEventListener('click', async () => {
+    const items = [{
+      rawBlob: state.currentRawBlob,
+      rotation: state.currentRotation,
+      corners: state.currentCorners.map((p) => ({ ...p }))
+    }];
     while (state.pendingQueue.length > 0) {
-      const raw = state.pendingQueue.shift();
-      const det = CVEngine.detectDocumentCorners(raw);
-      batch.push({ raw, corners: det.corners });
+      const qItem = state.pendingQueue.shift();
+      items.push({ rawBlob: qItem.rawBlob, rotation: 0, corners: null });
     }
-    showToast(`Auto-scanning ${batch.length} pages into 1 PDF…`);
-    setTimeout(() => {
-      const doc = ensureActiveDoc();
-      for (const item of batch) {
-        const warped = CVEngine.warpPerspective(item.raw, item.corners, 1800, { flattenFolds: true });
-        const finalC = CVEngine.applyFilter(warped, 'magic', 0, 0);
+    releaseEditorCanvases(true);
+
+    showToast(`Auto-scanning ${items.length} pages into 1 PDF…`);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const doc = ensureActiveDoc();
+    let firstCoverBlob = null;
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      let baseRaw = null, rawC = null, warped = null, finalC = null;
+      try {
+        const decoded = await blobToCanvasWithMeta(item.rawBlob, MAX_RAW_SIDE);
+        baseRaw = decoded.canvas;
+        rawC = item.rotation ? CVEngine.rotateCanvas(baseRaw, item.rotation) : baseRaw;
+        const corners = item.corners || CVEngine.detectDocumentCorners(rawC).corners;
+        warped = CVEngine.warpPerspective(rawC, corners, MAX_WARP_SIDE, { flattenFolds: true });
+        finalC = CVEngine.applyFilter(warped, 'magic', 0, 0);
+
+        const [finalBlob, thumbBlob] = await Promise.all([
+          canvasToJpgBlob(finalC, 0.92),
+          canvasToJpgBlob(finalC, 0.76, 360)
+        ]);
+        const thumbDataUrl = makeThumbDataUrl(finalC, 360, 0.74);
+
         const pageObj = {
-          id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          id: `${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
           docId: doc.id,
-          rawCanvas: item.raw,
-          corners: item.corners.map((p) => ({ ...p })),
-          warpedCanvas: warped,
-          finalCanvas: finalC,
+          thumbDataUrl,
+          corners: corners.map((p) => ({ ...p })),
+          rotation: item.rotation || 0,
           filter: 'magic',
           brightness: 0,
           contrast: 0,
           flattenFolds: true
         };
+        if (!window.ClearScanStore) {
+          pageObj._fallbackRawBlob = item.rawBlob;
+          pageObj._fallbackFinalBlob = finalBlob;
+        }
         const order = state.pages.length;
         state.pages.push(pageObj);
-        if (window.ClearScanStore) ClearScanStore.savePage(doc.id, pageObj, order);
+        if (order === 0) firstCoverBlob = thumbBlob || finalBlob;
+
+        if (window.ClearScanStore) {
+          await ClearScanStore.savePage(doc.id, { ...pageObj, rawBlob: item.rawBlob, finalBlob, thumbBlob }, order);
+        }
+      } catch (_) {
+        // Skip broken item gracefully
+      } finally {
+        releaseCanvas(finalC);
+        releaseCanvas(warped);
+        if (rawC && rawC !== baseRaw) releaseCanvas(rawC);
+        releaseCanvas(baseRaw);
       }
-      syncActiveDocMeta();
-      showView('workspace');
-      renderWorkspace();
-      showToast(`${batch.length} pages combined into 1 PDF!`);
-    }, 30);
+    }
+
+    await syncActiveDocMeta(firstCoverBlob);
+    showView('workspace');
+    renderWorkspace();
+    showToast(`${items.length} pages combined into 1 PDF!`);
   });
 
   $('btn-crop-full').addEventListener('click', () => {
@@ -1052,20 +1484,22 @@
   });
 
   $('btn-crop-rotate').addEventListener('click', () => {
-    state.currentRawCanvas = CVEngine.rotateCanvas90(state.currentRawCanvas);
-    const res = CVEngine.detectDocumentCorners(state.currentRawCanvas);
-    state.currentCorners = res.corners;
-    state.currentDetected = res.detected;
-    updateDetectBadge(res.detected);
+    state.currentRotation = (state.currentRotation + 90) % 360;
+    rebuildRotatedRawCanvas();
+    state.currentCorners = rotateCornersCW(state.currentCorners);
     sizeCropCanvas();
     drawCropOverlay();
   });
 
   function warpCurrentForFilter() {
+    if (state.currentPreviewCanvas && state.currentPreviewCanvas !== state.currentWarpedCanvas) {
+      releaseCanvas(state.currentPreviewCanvas);
+    }
+    releaseCanvas(state.currentWarpedCanvas);
     state.currentWarpedCanvas = CVEngine.warpPerspective(
       state.currentRawCanvas,
       state.currentCorners,
-      1800,
+      MAX_WARP_SIDE,
       { flattenFolds: state.currentFlattenFolds }
     );
     state.currentPreviewCanvas = makeDownscaledCopy(state.currentWarpedCanvas, 780);
@@ -1092,7 +1526,9 @@
       const tCtx = thumbEl.getContext('2d');
       tCtx.clearRect(0, 0, thumbEl.width, thumbEl.height);
       tCtx.drawImage(rendered, 0, 0, thumbEl.width, thumbEl.height);
+      releaseCanvas(rendered);
     });
+    if (tiny !== state.currentPreviewCanvas) releaseCanvas(tiny);
   }
 
   function openFilterView() {
@@ -1129,6 +1565,7 @@
       filterCanvas.width = shown.width;
       filterCanvas.height = shown.height;
       filterCanvas.getContext('2d').drawImage(shown, 0, 0);
+      if (shown !== src) releaseCanvas(shown);
       $('filter-processing').classList.add('hidden');
     });
   }
@@ -1176,16 +1613,25 @@
   });
 
   $('btn-filter-rotate').addEventListener('click', () => {
-    state.currentWarpedCanvas = CVEngine.rotateCanvas90(state.currentWarpedCanvas);
-    state.currentPreviewCanvas = makeDownscaledCopy(state.currentWarpedCanvas, 780);
-    renderFilterThumbnails();
-    runFilterPreview();
+    // Rotate non-destructively from raw (update rotation + corners, re-warp directly from raw)
+    $('filter-processing').classList.remove('hidden');
+    setTimeout(() => {
+      state.currentRotation = (state.currentRotation + 90) % 360;
+      state.currentCorners = rotateCornersCW(state.currentCorners);
+      rebuildRotatedRawCanvas();
+      warpCurrentForFilter();
+      renderFilterThumbnails();
+      runFilterPreview();
+    }, 16);
   });
 
   $('btn-filter-back').addEventListener('click', () => openCropView());
 
-  $('btn-filter-save').addEventListener('click', () => {
-    // Render crisp full-resolution output on Save
+  $('btn-filter-save').addEventListener('click', async () => {
+    $('filter-processing').classList.remove('hidden');
+    await new Promise((r) => setTimeout(r, 16));
+
+    // Render crisp full-resolution output directly from raw-derived warped canvas
     const finalHighRes = CVEngine.applyFilter(
       state.currentWarpedCanvas,
       state.currentFilter,
@@ -1193,20 +1639,31 @@
       state.currentContrast
     );
 
+    const [finalBlob, thumbBlob] = await Promise.all([
+      canvasToJpgBlob(finalHighRes, 0.92),
+      canvasToJpgBlob(finalHighRes, 0.76, 360)
+    ]);
+    const thumbDataUrl = makeThumbDataUrl(finalHighRes, 360, 0.74);
+    releaseCanvas(finalHighRes);
+
     const doc = ensureActiveDoc();
     const existingId = state.editingIndex >= 0 ? state.pages[state.editingIndex].id : null;
+    const rawBlob = state.currentRawBlob;
     const pageObj = {
       id: existingId || `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       docId: doc.id,
-      rawCanvas: state.currentRawCanvas,
+      thumbDataUrl,
       corners: state.currentCorners.map((p) => ({ ...p })),
-      warpedCanvas: state.currentWarpedCanvas,
-      finalCanvas: finalHighRes,
+      rotation: state.currentRotation,
       filter: state.currentFilter,
       brightness: state.currentBrightness,
       contrast: state.currentContrast,
       flattenFolds: state.currentFlattenFolds
     };
+    if (!window.ClearScanStore) {
+      pageObj._fallbackRawBlob = rawBlob;
+      pageObj._fallbackFinalBlob = finalBlob;
+    }
 
     let saveOrder;
     if (state.editingIndex >= 0) {
@@ -1220,29 +1677,16 @@
     }
 
     if (window.ClearScanStore) {
-      ClearScanStore.savePage(doc.id, pageObj, saveOrder);
+      await ClearScanStore.savePage(doc.id, { ...pageObj, rawBlob, finalBlob, thumbBlob }, saveOrder);
     }
-    syncActiveDocMeta();
+    await syncActiveDocMeta(saveOrder === 0 ? (thumbBlob || finalBlob) : null);
 
-    processNextInQueue();
+    $('filter-processing').classList.add('hidden');
+    await processNextInQueue();
   });
 
   // ==================== SMART PDF & JPG EXPORT (iOS PWA + ANDROID APK + DESKTOP) ====================
   const JPG_QUALITY_MAP = { small: 0.78, balanced: 0.89, hd: 0.96 };
-
-  function canvasToJpgBlob(canvas, quality = 0.89) {
-    return new Promise((resolve) => {
-      if (canvas.toBlob) {
-        canvas.toBlob((b) => resolve(b), 'image/jpeg', quality);
-      } else {
-        const dataUrl = canvas.toDataURL('image/jpeg', quality);
-        const bin = atob(dataUrl.split(',')[1]);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        resolve(new Blob([bytes], { type: 'image/jpeg' }));
-      }
-    });
-  }
 
   function blobToDataUrl(blob) {
     return new Promise((resolve, reject) => {
@@ -1320,10 +1764,13 @@
       .replace(/[\\/:*?"<>|]/g, '_') || 'ClearScan_Document';
   }
 
-  function buildCurrentPDF() {
+  async function buildCurrentPDF() {
     const filename = `${getSafeBaseName()}.pdf`;
-    const canvases = state.pages.map((p) => p.finalCanvas);
-    const blob = PDFEngine.generatePDF(canvases, {
+    const sources = state.pages.map((p) => async () => {
+      const blobs = await getPageBlobs(p);
+      return blobs.finalBlob;
+    });
+    const blob = await PDFEngine.generatePDFAsync(sources, {
       pageSize: state.exportPageSize,
       quality: state.exportQuality
     });
@@ -1335,7 +1782,14 @@
     const q = JPG_QUALITY_MAP[state.exportQuality] || 0.89;
     const items = [];
     for (let i = 0; i < state.pages.length; i++) {
-      const blob = await canvasToJpgBlob(state.pages[i].finalCanvas, q);
+      const blobs = await getPageBlobs(state.pages[i]);
+      if (!blobs.finalBlob) continue;
+      let blob = blobs.finalBlob;
+      if (state.exportQuality !== 'balanced') {
+        const decoded = await blobToCanvasWithMeta(blobs.finalBlob, MAX_WARP_SIDE);
+        blob = await canvasToJpgBlob(decoded.canvas, q);
+        releaseCanvas(decoded.canvas);
+      }
       const filename = state.pages.length === 1 ? `${base}.jpg` : `${base}_p${i + 1}.jpg`;
       items.push({ blob, filename, mime: 'image/jpeg' });
     }
@@ -1415,19 +1869,21 @@
   async function exportSinglePageJpg(idx) {
     const page = state.pages[idx];
     if (!page) return;
+    const blobs = await getPageBlobs(page);
+    if (!blobs.finalBlob) { showToast('Page image unavailable'); return; }
     const now = new Date();
     const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
     const filename = `ClearScan_${stamp}_p${idx + 1}.jpg`;
-    const blob = await canvasToJpgBlob(page.finalCanvas, 0.92);
-    const res = await shareOrSaveFiles([{ blob, filename, mime: 'image/jpeg' }], isIOS);
+    const res = await shareOrSaveFiles([{ blob: blobs.finalBlob, filename, mime: 'image/jpeg' }], isIOS);
     if (res === 'downloaded') showToast(`Saved ${filename}`);
     else if (res === 'shared') showToast(isIOS ? 'Done!' : `Shared ${filename}`);
     else if (res === 'opened') showToast('Opened image — long press to save');
   }
 
   $('btn-pdf-download').addEventListener('click', async () => {
+    showToast('Preparing export…');
     const items = state.exportFormat === 'pdf'
-      ? [buildCurrentPDF()]
+      ? [await buildCurrentPDF()]
       : await buildCurrentJPGs();
     const res = await shareOrSaveFiles(items, false);
     if (res === 'cancelled') return;
@@ -1442,8 +1898,9 @@
   });
 
   $('btn-pdf-share').addEventListener('click', async () => {
+    showToast('Preparing share…');
     const items = state.exportFormat === 'pdf'
-      ? [buildCurrentPDF()]
+      ? [await buildCurrentPDF()]
       : await buildCurrentJPGs();
     const res = await shareOrSaveFiles(items, true);
     if (res === 'cancelled') return;
@@ -1455,8 +1912,8 @@
     }
   });
 
-  $('btn-ios-preview-pdf').addEventListener('click', () => {
-    const { blob } = buildCurrentPDF();
+  $('btn-ios-preview-pdf').addEventListener('click', async () => {
+    const { blob } = await buildCurrentPDF();
     const url = URL.createObjectURL(blob);
     window.open(url, '_blank', 'noopener');
     setTimeout(() => URL.revokeObjectURL(url), 60000);
@@ -1465,9 +1922,10 @@
 
   // Expose minimal test hook for automated verification
   window.__ClearScanTest = {
-    loadCanvasForTest(canvas) {
-      state.pendingQueue.push(canvas);
-      processNextInQueue();
+    async loadCanvasForTest(canvas) {
+      const rawBlob = await canvasToJpgBlob(canvas, RAW_JPEG_QUALITY, MAX_RAW_SIDE);
+      state.pendingQueue.push({ rawBlob });
+      await processNextInQueue();
     },
     getState() {
       return {
@@ -1477,6 +1935,7 @@
         pageCount: state.pages.length,
         detected: state.currentDetected,
         corners: state.currentCorners,
+        rotation: state.currentRotation,
         filter: state.currentFilter,
         flattenFolds: state.currentFlattenFolds,
         exportFormat: state.exportFormat
