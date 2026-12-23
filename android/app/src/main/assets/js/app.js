@@ -44,6 +44,7 @@
     cameraStream: null,
     cameraTrack: null,
     torchOn: false,
+    autoCapture: true,
     isCapturing: false,
     hdBannerDismissed: false,
     camCapturedCount: 0,
@@ -801,6 +802,373 @@
     }
   });
 
+  // ==================== LIVE EDGE DETECTION (WORKER + OVERLAY + AUTO-CAPTURE) ====================
+  const AUTO_CAPTURE_KEY = 'clearscan_auto_capture';
+  const liveDetect = {
+    worker: null,
+    timerId: null,
+    rafId: null,
+    inFlight: false,
+    seq: 0,
+    probeCanvas: null,
+    probeCtx: null,
+    smoothedCorners: null,
+    lastStableCorners: null,
+    stableSince: 0,
+    lastDetectedAt: 0,
+    confidence: 0,
+    detected: false,
+    holdProgress: 0,
+    waitForPageChange: false,
+    lastCaptureSignature: null,
+    lastCaptureCorners: null,
+    lostFramesAfterCapture: 0,
+    capturedBannerUntil: 0
+  };
+
+  try {
+    const savedAuto = localStorage.getItem(AUTO_CAPTURE_KEY);
+    if (savedAuto === '0') state.autoCapture = false;
+  } catch (_) {}
+
+  function syncAutoCaptureBtn() {
+    const btn = $('btn-camera-auto');
+    if (!btn) return;
+    btn.textContent = state.autoCapture ? 'Auto' : 'Manual';
+    btn.classList.toggle('active', state.autoCapture);
+  }
+  syncAutoCaptureBtn();
+
+  $('btn-camera-auto').addEventListener('click', () => {
+    state.autoCapture = !state.autoCapture;
+    try { localStorage.setItem(AUTO_CAPTURE_KEY, state.autoCapture ? '1' : '0'); } catch (_) {}
+    syncAutoCaptureBtn();
+    liveDetect.stableSince = 0;
+    liveDetect.holdProgress = 0;
+    liveDetect.waitForPageChange = false;
+    setCamStatus(state.autoCapture ? 'Searching' : 'Manual mode', '');
+  });
+
+  function setCamStatus(text, tone = '') {
+    const pill = $('cam-status-pill');
+    if (!pill) return;
+    pill.textContent = text;
+    pill.classList.remove('state-hold', 'state-captured', 'state-warn');
+    if (tone) pill.classList.add(tone);
+  }
+
+  function quadAreaNorm(pts) {
+    if (!pts || pts.length !== 4) return 0;
+    return Math.abs(
+      (pts[0].x * pts[1].y - pts[1].x * pts[0].y) +
+      (pts[1].x * pts[2].y - pts[2].x * pts[1].y) +
+      (pts[2].x * pts[3].y - pts[3].x * pts[2].y) +
+      (pts[3].x * pts[0].y - pts[0].x * pts[3].y)
+    ) * 0.5;
+  }
+
+  function maxCornerDelta(a, b) {
+    if (!a || !b) return 1;
+    let m = 0;
+    for (let i = 0; i < 4; i++) {
+      const d = Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y);
+      if (d > m) m = d;
+    }
+    return m;
+  }
+
+  function signatureDiff(sigA, sigB) {
+    if (!sigA || !sigB || sigA.length !== sigB.length) return 999;
+    let sum = 0;
+    for (let i = 0; i < sigA.length; i++) sum += Math.abs(sigA[i] - sigB[i]);
+    return sum / sigA.length;
+  }
+
+  function mapVideoNormToOverlay(normPt, vw, vh, cw, ch) {
+    // Exact object-fit: cover coordinate mapping
+    const scale = Math.max(cw / Math.max(1, vw), ch / Math.max(1, vh));
+    const renderedW = vw * scale;
+    const renderedH = vh * scale;
+    const offsetX = (cw - renderedW) * 0.5;
+    const offsetY = (ch - renderedH) * 0.5;
+    return {
+      x: offsetX + normPt.x * renderedW,
+      y: offsetY + normPt.y * renderedH
+    };
+  }
+
+  function drawCameraOverlay() {
+    liveDetect.rafId = null;
+    const overlay = $('camera-overlay');
+    const video = $('camera-video');
+    const stage = $('camera-stage');
+    if (!overlay || !video || !stage) return;
+
+    const cw = stage.clientWidth;
+    const ch = stage.clientHeight;
+    if (cw < 20 || ch < 20) return;
+
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const targetW = Math.round(cw * dpr);
+    const targetH = Math.round(ch * dpr);
+    if (overlay.width !== targetW || overlay.height !== targetH) {
+      overlay.width = targetW;
+      overlay.height = targetH;
+    }
+    const ctx = overlay.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cw, ch);
+
+    const now = performance.now();
+    const hasFreshQuad = liveDetect.smoothedCorners && (now - liveDetect.lastDetectedAt < 450);
+    const guide = $('camera-guide-frame');
+    if (guide) guide.classList.toggle('hidden', Boolean(hasFreshQuad));
+
+    if (!hasFreshQuad || !video.videoWidth || !video.videoHeight) return;
+
+    const pts = liveDetect.smoothedCorners.map((p) =>
+      mapVideoNormToOverlay(p, video.videoWidth, video.videoHeight, cw, ch)
+    );
+
+    const holding = liveDetect.holdProgress > 0.05;
+    const strokeColor = liveDetect.waitForPageChange
+      ? '#6ee7b7'
+      : (holding ? '#2dd4bf' : 'rgba(45, 212, 191, 0.85)');
+    const fillColor = liveDetect.waitForPageChange
+      ? 'rgba(16, 185, 129, 0.14)'
+      : (holding ? 'rgba(20, 184, 166, 0.22)' : 'rgba(20, 184, 166, 0.10)');
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < 4; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.closePath();
+    ctx.fillStyle = fillColor;
+    ctx.fill();
+    ctx.lineWidth = holding ? 3.2 : 2.4;
+    ctx.strokeStyle = strokeColor;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    // Corner accent dots
+    for (const p of pts) {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, holding ? 6 : 5, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = strokeColor;
+      ctx.stroke();
+    }
+
+    // Center hold-still circular progress ring during auto-capture lock
+    if (state.autoCapture && holding && !liveDetect.waitForPageChange) {
+      const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25;
+      const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 24, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, 24, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, liveDetect.holdProgress));
+      ctx.strokeStyle = '#2dd4bf';
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function scheduleOverlayDraw() {
+    if (!liveDetect.rafId) liveDetect.rafId = requestAnimationFrame(drawCameraOverlay);
+  }
+
+  function handleLiveDetectResult(res) {
+    liveDetect.inFlight = false;
+    if (!state.cameraStream || state.activeView !== 'camera') return;
+
+    const now = performance.now();
+    const { detected, confidence, corners, quality, signature } = res;
+    liveDetect.detected = Boolean(detected);
+    liveDetect.confidence = confidence || 0;
+
+    // Anti-duplicate guard: wait until user moves or swaps the page after auto-capture
+    if (liveDetect.waitForPageChange) {
+      if (!detected || confidence < 0.30) {
+        liveDetect.lostFramesAfterCapture++;
+      } else {
+        liveDetect.lostFramesAfterCapture = 0;
+      }
+      const movedCorners = detected && liveDetect.lastCaptureCorners && maxCornerDelta(corners, liveDetect.lastCaptureCorners) > 0.095;
+      const changedContent = signature && liveDetect.lastCaptureSignature && signatureDiff(signature, liveDetect.lastCaptureSignature) > 14;
+      if (liveDetect.lostFramesAfterCapture >= 3 || movedCorners || changedContent) {
+        liveDetect.waitForPageChange = false;
+        liveDetect.lastCaptureSignature = null;
+        liveDetect.lastCaptureCorners = null;
+        liveDetect.stableSince = 0;
+        liveDetect.holdProgress = 0;
+      }
+    }
+
+    if (detected && confidence >= 0.32 && corners) {
+      liveDetect.lastDetectedAt = now;
+      if (!liveDetect.smoothedCorners || maxCornerDelta(liveDetect.smoothedCorners, corners) > 0.14) {
+        liveDetect.smoothedCorners = corners.map((p) => ({ x: p.x, y: p.y }));
+      } else {
+        // Exponential moving average smoothing for rock-steady quad overlay
+        const alpha = 0.38;
+        liveDetect.smoothedCorners = liveDetect.smoothedCorners.map((p, i) => ({
+          x: p.x + (corners[i].x - p.x) * alpha,
+          y: p.y + (corners[i].y - p.y) * alpha
+        }));
+      }
+    } else if (now - liveDetect.lastDetectedAt > 450) {
+      liveDetect.smoothedCorners = null;
+      liveDetect.stableSince = 0;
+      liveDetect.holdProgress = 0;
+    }
+
+    // Status pill & Auto-capture state machine
+    if (now < liveDetect.capturedBannerUntil) {
+      setCamStatus('Captured', 'state-captured');
+    } else if (liveDetect.waitForPageChange) {
+      setCamStatus('Next page ready', '');
+    } else if (!detected || confidence < 0.36) {
+      liveDetect.stableSince = 0;
+      liveDetect.holdProgress = 0;
+      setCamStatus(state.autoCapture ? 'Searching' : 'Manual mode', '');
+    } else {
+      const area = quadAreaNorm(liveDetect.smoothedCorners);
+      if (area < 0.14) {
+        liveDetect.stableSince = 0;
+        liveDetect.holdProgress = 0;
+        setCamStatus('Move closer', 'state-warn');
+      } else if (!state.autoCapture) {
+        liveDetect.stableSince = 0;
+        liveDetect.holdProgress = 0;
+        setCamStatus('Document found — tap shutter', 'state-hold');
+      } else if (confidence < 0.44 || (quality && (quality.isBlurry || quality.isDark))) {
+        liveDetect.stableSince = 0;
+        liveDetect.holdProgress = 0;
+        setCamStatus(quality && quality.isDark ? 'Need more light' : 'Hold steady to focus', 'state-warn');
+      } else {
+        // Check corner stability across frames (~1s lock)
+        if (!liveDetect.lastStableCorners || maxCornerDelta(liveDetect.smoothedCorners, liveDetect.lastStableCorners) > 0.024) {
+          liveDetect.lastStableCorners = liveDetect.smoothedCorners.map((p) => ({ x: p.x, y: p.y }));
+          liveDetect.stableSince = now;
+        }
+        const elapsed = now - liveDetect.stableSince;
+        liveDetect.holdProgress = Math.min(1, elapsed / 950);
+        setCamStatus('Hold still', 'state-hold');
+
+        if (elapsed >= 950 && !state.isCapturing) {
+          liveDetect.waitForPageChange = true;
+          liveDetect.lastCaptureSignature = signature;
+          liveDetect.lastCaptureCorners = liveDetect.smoothedCorners.map((p) => ({ x: p.x, y: p.y }));
+          liveDetect.lostFramesAfterCapture = 0;
+          liveDetect.stableSince = 0;
+          liveDetect.holdProgress = 0;
+          liveDetect.capturedBannerUntil = performance.now() + 950;
+          setCamStatus('Captured', 'state-captured');
+          captureLiveFrame({ isAuto: true, hintCorners: liveDetect.lastCaptureCorners, hintConfidence: confidence });
+        }
+      }
+    }
+
+    scheduleOverlayDraw();
+  }
+
+  function tickLiveDetect() {
+    if (!state.cameraStream || state.activeView !== 'camera') return;
+    if (liveDetect.inFlight || state.isCapturing) return;
+    const video = $('camera-video');
+    if (!video || !video.videoWidth || !video.videoHeight || video.readyState < 2) return;
+
+    const maxDim = 320;
+    const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+    const pw = Math.max(64, Math.round(video.videoWidth * scale));
+    const ph = Math.max(64, Math.round(video.videoHeight * scale));
+
+    if (!liveDetect.probeCanvas) {
+      liveDetect.probeCanvas = document.createElement('canvas');
+      liveDetect.probeCtx = liveDetect.probeCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (liveDetect.probeCanvas.width !== pw || liveDetect.probeCanvas.height !== ph) {
+      liveDetect.probeCanvas.width = pw;
+      liveDetect.probeCanvas.height = ph;
+    }
+
+    liveDetect.probeCtx.drawImage(video, 0, 0, pw, ph);
+    const imgData = liveDetect.probeCtx.getImageData(0, 0, pw, ph);
+    liveDetect.inFlight = true;
+    const seq = ++liveDetect.seq;
+
+    if (liveDetect.worker) {
+      const buf = imgData.data.buffer;
+      liveDetect.worker.postMessage({ type: 'detect', seq, width: pw, height: ph, buffer: buf }, [buf]);
+    } else {
+      // Fallback if Worker is unavailable
+      const det = CVEngine.detectCornersFromRGBA(imgData.data, pw, ph);
+      const quality = CVEngine.analyzeCaptureQualityRGBA(imgData.data, pw, ph);
+      handleLiveDetectResult({ seq, ...det, quality, signature: null });
+    }
+  }
+
+  function startLiveDetectLoop() {
+    stopLiveDetectLoop();
+    if (typeof Worker !== 'undefined') {
+      try {
+        liveDetect.worker = new Worker('./js/detect-worker.js');
+        liveDetect.worker.onmessage = (e) => {
+          if (e.data && e.data.type === 'result') handleLiveDetectResult(e.data);
+          else liveDetect.inFlight = false;
+        };
+        liveDetect.worker.onerror = () => {
+          liveDetect.inFlight = false;
+          if (liveDetect.worker) { liveDetect.worker.terminate(); liveDetect.worker = null; }
+        };
+      } catch (_) {
+        liveDetect.worker = null;
+      }
+    }
+    liveDetect.smoothedCorners = null;
+    liveDetect.lastStableCorners = null;
+    liveDetect.stableSince = 0;
+    liveDetect.holdProgress = 0;
+    liveDetect.waitForPageChange = false;
+    liveDetect.capturedBannerUntil = 0;
+    setCamStatus(state.autoCapture ? 'Searching' : 'Manual mode', '');
+    // ~9 fps (110ms) with strict 1-frame-in-flight guard
+    liveDetect.timerId = setInterval(tickLiveDetect, 110);
+  }
+
+  function stopLiveDetectLoop() {
+    if (liveDetect.timerId) {
+      clearInterval(liveDetect.timerId);
+      liveDetect.timerId = null;
+    }
+    if (liveDetect.rafId) {
+      cancelAnimationFrame(liveDetect.rafId);
+      liveDetect.rafId = null;
+    }
+    if (liveDetect.worker) {
+      liveDetect.worker.terminate();
+      liveDetect.worker = null;
+    }
+    releaseCanvas(liveDetect.probeCanvas);
+    liveDetect.probeCanvas = null;
+    liveDetect.probeCtx = null;
+    liveDetect.inFlight = false;
+    liveDetect.smoothedCorners = null;
+    liveDetect.holdProgress = 0;
+    const overlay = $('camera-overlay');
+    if (overlay) releaseCanvas(overlay);
+    const guide = $('camera-guide-frame');
+    if (guide) guide.classList.remove('hidden');
+  }
+
   // ==================== LIVE CAMERA (4K IDEAL + IMAGECAPTURE + TORCH + FOCUS) ====================
   function grabVideoFrameCanvas(video, maxSide = MAX_RAW_SIDE) {
     let w = video.videoWidth;
@@ -873,6 +1241,7 @@
       video.srcObject = stream;
       await video.play();
       showView('camera');
+      startLiveDetectLoop();
     } catch (_) {
       showToast('Opening native camera…');
       $('input-native-camera').click();
@@ -880,6 +1249,7 @@
   }
 
   function stopCamera() {
+    stopLiveDetectLoop();
     if (state.torchOn && state.cameraTrack && typeof state.cameraTrack.applyConstraints === 'function') {
       state.cameraTrack.applyConstraints({ advanced: [{ torch: false }] }).catch(() => {});
     }
@@ -959,7 +1329,7 @@
     showToast('Keeping Live Camera');
   });
 
-  $('btn-shutter').addEventListener('click', async () => {
+  async function captureLiveFrame(opts = {}) {
     const video = $('camera-video');
     if (state.isCapturing || !video.videoWidth) return;
     state.isCapturing = true;
@@ -1008,6 +1378,7 @@
         if (!keep) {
           releaseCanvas(rawCanvas);
           rawCanvas = null;
+          liveDetect.waitForPageChange = false;
           state.isCapturing = false;
           return;
         }
@@ -1022,7 +1393,7 @@
         state.pendingQueue.push({ rawBlob });
         state.camCapturedCount++;
         updateCamBadge();
-        showToast(`Captured page ${state.camCapturedCount}`);
+        showToast(opts.isAuto ? `Auto-captured page ${state.camCapturedCount}` : `Captured page ${state.camCapturedCount}`);
       }
     } catch (_) {
       releaseCanvas(rawCanvas);
@@ -1030,7 +1401,9 @@
     } finally {
       state.isCapturing = false;
     }
-  });
+  }
+
+  $('btn-shutter').addEventListener('click', () => captureLiveFrame({ isAuto: false }));
 
   $('btn-cam-done').addEventListener('click', () => {
     stopCamera();

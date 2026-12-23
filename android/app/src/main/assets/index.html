@@ -182,19 +182,21 @@
         <button id="btn-camera-close" class="cam-icon-btn" aria-label="Close camera">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
-        <div class="cam-pill" id="cam-status-pill">Hold steady over document</div>
+        <div class="cam-pill" id="cam-status-pill">Searching</div>
         <div class="cam-top-right">
+          <button id="btn-camera-auto" class="cam-text-btn active" title="Toggle Auto-Capture mode">Auto</button>
           <button id="btn-camera-torch" class="cam-icon-btn hidden" aria-label="Toggle flash torch" title="Toggle torch">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
           </button>
-          <button id="btn-camera-native" class="cam-text-btn" title="Use phone native camera in full HD">HD Mode</button>
+          <button id="btn-camera-native" class="cam-text-btn" title="Use phone native camera in full HD">HD</button>
         </div>
       </div>
 
-      <div class="camera-stage">
+      <div class="camera-stage" id="camera-stage">
         <video id="camera-video" autoplay playsinline muted></video>
+        <canvas id="camera-overlay" class="camera-overlay"></canvas>
         <div id="camera-flash" class="camera-flash"></div>
-        <div class="camera-guide-frame">
+        <div class="camera-guide-frame" id="camera-guide-frame">
           <span class="corner tl"></span>
           <span class="corner tr"></span>
           <span class="corner bl"></span>
