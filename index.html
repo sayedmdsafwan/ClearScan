@@ -71,6 +71,19 @@
 
         <!-- Saved Documents List -->
         <div id="docs-container" class="docs-container hidden">
+          <div class="lib-toolbar">
+            <div class="search-box">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input type="search" id="lib-search-input" placeholder="Search documents or text…" autocomplete="off" />
+              <button id="btn-lib-search-clear" class="search-clear hidden" aria-label="Clear search">×</button>
+            </div>
+            <select id="lib-sort-select" class="sort-select" aria-label="Sort documents">
+              <option value="newest">Newest</option>
+              <option value="oldest">Oldest</option>
+              <option value="name">Name A–Z</option>
+              <option value="pages">Most Pages</option>
+            </select>
+          </div>
           <div class="doc-meta-bar">
             <div class="doc-count-wrap">
               <span id="docs-count-label">0 Documents</span>
@@ -79,6 +92,7 @@
             <span class="hint-text">Each card = 1 PDF</span>
           </div>
           <div id="docs-list" class="docs-list"></div>
+          <div id="lib-no-results" class="no-results hidden">No matching documents</div>
           <p class="storage-footnote">Stored privately in your browser/app. Uninstalling the app clears saved documents.</p>
         </div>
       </main>
@@ -221,9 +235,12 @@
           <span class="shutter-inner"></span>
         </button>
 
-        <button id="btn-cam-done" class="cam-side-btn hidden">
-          <span class="cam-badge" id="cam-captured-count">0</span>
-          <span>Process</span>
+        <button id="btn-cam-done" class="cam-side-btn cam-tray-btn hidden" aria-label="Review captured pages">
+          <span class="cam-thumb-wrap">
+            <img id="cam-last-thumb" class="cam-last-thumb" alt="Last captured page" />
+            <span class="cam-badge" id="cam-captured-count">0</span>
+          </span>
+          <span>Done</span>
         </button>
         <div id="cam-spacer" class="cam-side-spacer"></div>
       </div>
@@ -430,8 +447,53 @@
       </div>
     </div>
 
-    <!-- Global Toast -->
-    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    <!-- ==================== MODAL: IN-APP TEXT INPUT SHEET (REPLACES prompt) ==================== -->
+    <div id="modal-input-sheet" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="input-sheet-title">
+      <div class="modal-sheet">
+        <div class="sheet-handle"></div>
+        <div class="modal-header">
+          <h3 id="input-sheet-title">Document Name</h3>
+          <button id="btn-input-sheet-close" class="icon-btn" aria-label="Close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="form-group">
+          <label for="input-sheet-field" id="input-sheet-label">Name</label>
+          <div class="input-with-suffix">
+            <input type="text" id="input-sheet-field" autocomplete="off" />
+          </div>
+        </div>
+        <div class="quality-warn-actions">
+          <button id="btn-input-sheet-cancel" class="secondary-action-btn">Cancel</button>
+          <button id="btn-input-sheet-ok" class="primary-action-btn">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: IN-APP CONFIRM SHEET (REPLACES confirm) ==================== -->
+    <div id="modal-confirm-sheet" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-sheet-title">
+      <div class="modal-sheet">
+        <div class="sheet-handle"></div>
+        <div class="modal-header">
+          <h3 id="confirm-sheet-title">Confirm</h3>
+        </div>
+        <p id="confirm-sheet-msg" class="confirm-sheet-msg"></p>
+        <div class="quality-warn-actions">
+          <button id="btn-confirm-cancel" class="secondary-action-btn">Cancel</button>
+          <button id="btn-confirm-ok" class="danger-action-btn">Delete</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Global Progress Overlay & Toast (with optional Undo) -->
+    <div id="global-progress" class="global-progress hidden" role="status" aria-live="polite">
+      <span class="progress-spinner"></span>
+      <span id="global-progress-text">Processing…</span>
+    </div>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite">
+      <span id="toast-text"></span>
+      <button id="btn-toast-undo" class="toast-undo-btn hidden">Undo</button>
+    </div>
   </div>
 
   <script src="./js/cv-engine.js"></script>

@@ -49,6 +49,11 @@
     isCapturing: false,
     hdBannerDismissed: false,
     camCapturedCount: 0,
+    retakeIndex: -1,
+    insertAtIndex: -1,
+    libSearchQuery: '',
+    libSortBy: 'newest',
+    pendingUndoDelete: null,
     exportFormat: 'pdf',
     exportPageSize: 'a4',
     exportQuality: 'balanced',
@@ -175,13 +180,100 @@
   }
 
   let toastTimer = null;
-  function showToast(msg) {
+  let toastUndoHandler = null;
+  function showToast(msg, opts = {}) {
     const el = $('toast');
-    el.textContent = msg;
+    const txt = $('toast-text');
+    const undoBtn = $('btn-toast-undo');
+    txt.textContent = msg;
+    toastUndoHandler = typeof opts.undoFn === 'function' ? opts.undoFn : null;
+    undoBtn.classList.toggle('hidden', !toastUndoHandler);
     el.classList.remove('hidden');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
+    toastTimer = setTimeout(() => {
+      el.classList.add('hidden');
+      undoBtn.classList.add('hidden');
+      toastUndoHandler = null;
+      if (typeof opts.onExpire === 'function') opts.onExpire();
+    }, opts.duration || 2400);
   }
+
+  $('btn-toast-undo').addEventListener('click', () => {
+    clearTimeout(toastTimer);
+    const fn = toastUndoHandler;
+    toastUndoHandler = null;
+    $('toast').classList.add('hidden');
+    $('btn-toast-undo').classList.add('hidden');
+    if (fn) fn();
+  });
+
+  function showProgress(msg = 'Processing…') {
+    $('global-progress-text').textContent = msg;
+    $('global-progress').classList.remove('hidden');
+  }
+
+  function hideProgress() {
+    $('global-progress').classList.add('hidden');
+  }
+
+  // ==================== IN-APP BOTTOM SHEETS (NO prompt / confirm) ====================
+  let inputSheetResolver = null;
+  function showInputSheet({ title = 'Enter Name', label = 'Name', value = '', okText = 'Save' }) {
+    return new Promise((resolve) => {
+      inputSheetResolver = resolve;
+      $('input-sheet-title').textContent = title;
+      $('input-sheet-label').textContent = label;
+      $('btn-input-sheet-ok').textContent = okText;
+      const field = $('input-sheet-field');
+      field.value = value;
+      $('modal-input-sheet').classList.remove('hidden');
+      requestAnimationFrame(() => {
+        field.focus();
+        field.select();
+      });
+    });
+  }
+
+  function closeInputSheet(result) {
+    $('modal-input-sheet').classList.add('hidden');
+    const cb = inputSheetResolver;
+    inputSheetResolver = null;
+    if (cb) cb(result);
+  }
+
+  $('btn-input-sheet-close').addEventListener('click', () => closeInputSheet(null));
+  $('btn-input-sheet-cancel').addEventListener('click', () => closeInputSheet(null));
+  $('btn-input-sheet-ok').addEventListener('click', () => closeInputSheet($('input-sheet-field').value));
+  $('input-sheet-field').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); closeInputSheet($('input-sheet-field').value); }
+  });
+  $('modal-input-sheet').addEventListener('click', (e) => {
+    if (e.target === $('modal-input-sheet')) closeInputSheet(null);
+  });
+
+  let confirmSheetResolver = null;
+  function showConfirmSheet({ title = 'Confirm', message = '', okText = 'Delete' }) {
+    return new Promise((resolve) => {
+      confirmSheetResolver = resolve;
+      $('confirm-sheet-title').textContent = title;
+      $('confirm-sheet-msg').textContent = message;
+      $('btn-confirm-ok').textContent = okText;
+      $('modal-confirm-sheet').classList.remove('hidden');
+    });
+  }
+
+  function closeConfirmSheet(result) {
+    $('modal-confirm-sheet').classList.add('hidden');
+    const cb = confirmSheetResolver;
+    confirmSheetResolver = null;
+    if (cb) cb(result);
+  }
+
+  $('btn-confirm-cancel').addEventListener('click', () => closeConfirmSheet(false));
+  $('btn-confirm-ok').addEventListener('click', () => closeConfirmSheet(true));
+  $('modal-confirm-sheet').addEventListener('click', (e) => {
+    if (e.target === $('modal-confirm-sheet')) closeConfirmSheet(false);
+  });
 
   // ==================== IMAGE LOADING & CANVAS MEMORY MANAGEMENT ====================
   function releaseCanvas(c) {
@@ -448,10 +540,15 @@
     showView('workspace');
   }
 
-  function renameDocument(docId) {
+  async function renameDocument(docId) {
     const doc = state.docs.find((d) => d.id === docId);
     if (!doc) return;
-    const next = prompt('Rename PDF document:', doc.name);
+    const next = await showInputSheet({
+      title: 'Rename Document',
+      label: 'PDF Name',
+      value: doc.name,
+      okText: 'Rename'
+    });
     if (next === null) return;
     const cleaned = next.trim().replace(/[\\/:*?"<>|]/g, '_');
     if (!cleaned) return;
@@ -466,7 +563,12 @@
   async function removeDocument(docId) {
     const doc = state.docs.find((d) => d.id === docId);
     if (!doc) return;
-    if (!confirm(`Delete "${doc.name}" (${doc.pageCount} ${doc.pageCount === 1 ? 'page' : 'pages'})?`)) return;
+    const ok = await showConfirmSheet({
+      title: 'Delete Document?',
+      message: `Delete "${doc.name}" (${doc.pageCount} ${doc.pageCount === 1 ? 'page' : 'pages'}) permanently?`,
+      okText: 'Delete'
+    });
+    if (!ok) return;
     state.docs = state.docs.filter((d) => d.id !== docId);
     if (state.activeDocId === docId) {
       state.activeDocId = null;
@@ -488,16 +590,43 @@
     openExportModal();
   }
 
+  function getFilteredSortedDocs() {
+    const q = (state.libSearchQuery || '').trim().toLowerCase();
+    let list = state.docs.slice();
+    if (q) {
+      list = list.filter((d) =>
+        (d.name || '').toLowerCase().includes(q) ||
+        (d.ocrText || '').toLowerCase().includes(q)
+      );
+    }
+    if (state.libSortBy === 'oldest') {
+      list.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+    } else if (state.libSortBy === 'name') {
+      list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    } else if (state.libSortBy === 'pages') {
+      list.sort((a, b) => (b.pageCount || 0) - (a.pageCount || 0));
+    } else {
+      list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    }
+    return list;
+  }
+
   function renderLibrary() {
     const hasDocs = state.docs.length > 0;
     $('lib-empty-state').classList.toggle('hidden', hasDocs);
     $('docs-container').classList.toggle('hidden', !hasDocs);
-    $('docs-count-label').textContent = `${state.docs.length} ${state.docs.length === 1 ? 'Document' : 'Documents'}`;
+
+    const visibleDocs = getFilteredSortedDocs();
+    const q = (state.libSearchQuery || '').trim().toLowerCase();
+    $('docs-count-label').textContent = q
+      ? `${visibleDocs.length} of ${state.docs.length} Documents`
+      : `${state.docs.length} ${state.docs.length === 1 ? 'Document' : 'Documents'}`;
+    $('lib-no-results').classList.toggle('hidden', !hasDocs || visibleDocs.length > 0);
 
     const list = $('docs-list');
     list.innerHTML = '';
 
-    state.docs.forEach((doc) => {
+    visibleDocs.forEach((doc) => {
       const card = document.createElement('div');
       card.className = 'doc-card';
       card.onclick = () => openDocument(doc.id);
@@ -537,6 +666,13 @@
       metaLine.appendChild(pill);
       metaLine.appendChild(time);
 
+      if (q && !(doc.name || '').toLowerCase().includes(q) && (doc.ocrText || '').toLowerCase().includes(q)) {
+        const matchTag = document.createElement('span');
+        matchTag.className = 'doc-page-pill';
+        matchTag.textContent = 'Text match';
+        metaLine.appendChild(matchTag);
+      }
+
       info.appendChild(nameEl);
       info.appendChild(metaLine);
 
@@ -572,7 +708,26 @@
     });
   }
 
+  $('lib-search-input').addEventListener('input', (e) => {
+    state.libSearchQuery = e.target.value || '';
+    $('btn-lib-search-clear').classList.toggle('hidden', !state.libSearchQuery);
+    renderLibrary();
+  });
+
+  $('btn-lib-search-clear').addEventListener('click', () => {
+    state.libSearchQuery = '';
+    $('lib-search-input').value = '';
+    $('btn-lib-search-clear').classList.add('hidden');
+    renderLibrary();
+  });
+
+  $('lib-sort-select').addEventListener('change', (e) => {
+    state.libSortBy = e.target.value || 'newest';
+    renderLibrary();
+  });
+
   $('btn-back-to-lib').addEventListener('click', () => {
+    flushPendingUndoDelete();
     state.activeDocId = null;
     state.pages = [];
     renderLibrary();
@@ -583,9 +738,14 @@
     if (state.activeDocId) renameDocument(state.activeDocId);
   });
 
-  $('btn-lib-new-doc').addEventListener('click', () => {
+  $('btn-lib-new-doc').addEventListener('click', async () => {
     const suggested = makeDefaultDocName();
-    const name = prompt('Name for new PDF document:', suggested);
+    const name = await showInputSheet({
+      title: 'New PDF Document',
+      label: 'Document Name',
+      value: suggested,
+      okText: 'Create'
+    });
     if (name === null) return;
     createDocRecord(name.trim() || suggested);
     renderLibrary();
@@ -627,7 +787,7 @@
 
       const thumbWrap = document.createElement('div');
       thumbWrap.className = 'page-thumb-wrap';
-      thumbWrap.onclick = () => editExistingPage(idx);
+      thumbWrap.onclick = () => editExistingPage(idx, 'filter');
 
       const img = document.createElement('img');
       img.src = page.thumbDataUrl || '';
@@ -648,41 +808,114 @@
       const actions = document.createElement('div');
       actions.className = 'page-card-actions';
 
-      const btnLeft = document.createElement('button');
-      btnLeft.className = 'card-mini-btn';
-      btnLeft.title = 'Move left';
-      btnLeft.disabled = idx === 0;
-      btnLeft.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="15 18 9 12 15 6"/></svg>';
-      btnLeft.onclick = () => movePage(idx, -1);
+      const btnRetake = document.createElement('button');
+      btnRetake.className = 'card-mini-btn';
+      btnRetake.title = 'Retake page';
+      btnRetake.setAttribute('aria-label', `Retake page ${idx + 1}`);
+      btnRetake.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="3.5"/></svg>';
+      btnRetake.onclick = () => retakePageInPlace(idx);
 
-      const btnRight = document.createElement('button');
-      btnRight.className = 'card-mini-btn';
-      btnRight.title = 'Move right';
-      btnRight.disabled = idx === state.pages.length - 1;
-      btnRight.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"/></svg>';
-      btnRight.onclick = () => movePage(idx, 1);
+      const btnCrop = document.createElement('button');
+      btnCrop.className = 'card-mini-btn';
+      btnCrop.title = 'Crop corners';
+      btnCrop.setAttribute('aria-label', `Crop page ${idx + 1}`);
+      btnCrop.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6.13 1L6 16a2 2 0 0 0 2 2h15"/><path d="M1 6.13L16 6a2 2 0 0 1 2 2v15"/></svg>';
+      btnCrop.onclick = () => editExistingPage(idx, 'crop');
 
-      const btnImg = document.createElement('button');
-      btnImg.className = 'card-mini-btn save-img';
-      btnImg.title = 'Save page as JPG image';
-      btnImg.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
-      btnImg.onclick = () => exportSinglePageJpg(idx);
+      const btnRotate = document.createElement('button');
+      btnRotate.className = 'card-mini-btn';
+      btnRotate.title = 'Rotate 90°';
+      btnRotate.setAttribute('aria-label', `Rotate page ${idx + 1}`);
+      btnRotate.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+      btnRotate.onclick = () => quickRotatePage(idx);
+
+      const btnFilter = document.createElement('button');
+      btnFilter.className = 'card-mini-btn save-img';
+      btnFilter.title = 'Filter & enhance';
+      btnFilter.setAttribute('aria-label', `Filter page ${idx + 1}`);
+      btnFilter.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+      btnFilter.onclick = () => editExistingPage(idx, 'filter');
 
       const btnDel = document.createElement('button');
       btnDel.className = 'card-mini-btn danger';
       btnDel.title = 'Delete page';
+      btnDel.setAttribute('aria-label', `Delete page ${idx + 1}`);
       btnDel.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>';
       btnDel.onclick = () => deletePage(idx);
 
-      actions.appendChild(btnLeft);
-      actions.appendChild(btnRight);
-      actions.appendChild(btnImg);
+      actions.appendChild(btnRetake);
+      actions.appendChild(btnCrop);
+      actions.appendChild(btnRotate);
+      actions.appendChild(btnFilter);
       actions.appendChild(btnDel);
 
       card.appendChild(thumbWrap);
       card.appendChild(actions);
       grid.appendChild(card);
     });
+  }
+
+  function retakePageInPlace(idx) {
+    state.retakeIndex = idx;
+    openCamera(false);
+  }
+
+  async function quickRotatePage(idx) {
+    const page = state.pages[idx];
+    if (!page) return;
+    showProgress('Rotating…');
+    let baseRaw = null, rawC = null, finalC = null;
+    try {
+      const blobs = await getPageBlobs(page);
+      if (!blobs.rawBlob) { showToast('Original photo unavailable'); return; }
+      const nextRot = ((page.rotation || 0) + 90) % 360;
+      const nextCorners = rotateCornersCW(page.corners);
+      const decoded = await blobToCanvasWithMeta(blobs.rawBlob, MAX_RAW_SIDE);
+      baseRaw = decoded.canvas;
+      rawC = nextRot ? CVEngine.rotateCanvas(baseRaw, nextRot) : baseRaw;
+      finalC = await warpAndFilterInWorker(
+        rawC,
+        nextCorners,
+        MAX_WARP_SIDE,
+        page.flattenFolds === true,
+        page.filter || 'magic',
+        page.brightness || 0,
+        page.contrast || 0
+      );
+      const [finalBlob, thumbBlob] = await Promise.all([
+        canvasToJpgBlob(finalC, 0.92),
+        canvasToJpgBlob(finalC, 0.76, 360)
+      ]);
+      page.rotation = nextRot;
+      page.corners = nextCorners;
+      page.thumbDataUrl = makeThumbDataUrl(finalC, 360, 0.74);
+      if (!window.ClearScanStore) page._fallbackFinalBlob = finalBlob;
+      if (window.ClearScanStore && state.activeDocId) {
+        await ClearScanStore.savePage(state.activeDocId, { ...page, rawBlob: blobs.rawBlob, finalBlob, thumbBlob }, idx);
+      }
+      await syncActiveDocMeta(idx === 0 ? (thumbBlob || finalBlob) : null);
+      renderWorkspace();
+    } catch (_) {
+      showToast('Rotate failed');
+    } finally {
+      releaseCanvas(finalC);
+      if (rawC && rawC !== baseRaw) releaseCanvas(rawC);
+      releaseCanvas(baseRaw);
+      hideProgress();
+    }
+  }
+
+  function flushPendingUndoDelete() {
+    const pending = state.pendingUndoDelete;
+    if (!pending) return;
+    state.pendingUndoDelete = null;
+    if (window.ClearScanStore && pending.page) {
+      ClearScanStore.deletePage(pending.page.id).then(() => {
+        if (pending.docId && state.activeDocId === pending.docId) {
+          ClearScanStore.syncPageOrder(pending.docId, state.pages);
+        }
+      });
+    }
   }
 
   function movePage(idx, delta) {
@@ -697,15 +930,33 @@
   }
 
   function deletePage(idx) {
+    flushPendingUndoDelete();
     const [removed] = state.pages.splice(idx, 1);
+    if (!removed) return;
+    const docId = state.activeDocId;
+    state.pendingUndoDelete = { page: removed, idx, docId };
     renderWorkspace();
-    if (window.ClearScanStore && removed) {
-      ClearScanStore.deletePage(removed.id).then(() => {
-        if (state.activeDocId) ClearScanStore.syncPageOrder(state.activeDocId, state.pages);
-      });
-    }
     syncActiveDocMeta();
-    showToast('Page removed');
+
+    showToast(`Page ${idx + 1} removed`, {
+      duration: 5000,
+      undoFn: () => {
+        const p = state.pendingUndoDelete;
+        if (!p || p.docId !== state.activeDocId) return;
+        state.pendingUndoDelete = null;
+        const restoreIdx = Math.min(p.idx, state.pages.length);
+        state.pages.splice(restoreIdx, 0, p.page);
+        renderWorkspace();
+        if (window.ClearScanStore && state.activeDocId) {
+          ClearScanStore.syncPageOrder(state.activeDocId, state.pages);
+        }
+        syncActiveDocMeta();
+        showToast('Page restored');
+      },
+      onExpire: () => {
+        flushPendingUndoDelete();
+      }
+    });
   }
 
   $('btn-clear-all').addEventListener('click', () => {
@@ -1278,11 +1529,16 @@
     }
   });
 
-  function updateCamBadge() {
+  function updateCamBadge(lastThumbUrl = null) {
     const has = state.camCapturedCount > 0;
     $('btn-cam-done').classList.toggle('hidden', !has);
     $('cam-spacer').classList.toggle('hidden', has);
     $('cam-captured-count').textContent = state.camCapturedCount;
+    if (lastThumbUrl) {
+      $('cam-last-thumb').src = lastThumbUrl;
+    } else if (!has) {
+      $('cam-last-thumb').removeAttribute('src');
+    }
   }
 
   $('btn-open-camera').addEventListener('click', () => openCamera(false));
@@ -1386,14 +1642,26 @@
       }
 
       // Store immutable raw JPEG 0.95 (max 3500px) once and release canvas immediately
+      const camThumb = makeThumbDataUrl(rawCanvas, 120, 0.70);
       const rawBlob = await canvasToJpgBlob(rawCanvas, RAW_JPEG_QUALITY, MAX_RAW_SIDE);
       releaseCanvas(rawCanvas);
       rawCanvas = null;
 
       if (rawBlob) {
-        state.pendingQueue.push({ rawBlob });
+        state.pendingQueue.push({
+          rawBlob,
+          hintCorners: opts.hintCorners || null,
+          hintConfidence: opts.hintConfidence || 0
+        });
         state.camCapturedCount++;
-        updateCamBadge();
+        updateCamBadge(camThumb);
+
+        // In Retake mode, replace that page immediately after 1 capture
+        if (state.retakeIndex >= 0) {
+          stopCamera();
+          await processNextInQueue();
+          return;
+        }
         showToast(opts.isAuto ? `Auto-captured page ${state.camCapturedCount}` : `Captured page ${state.camCapturedCount}`);
       }
     } catch (_) {
@@ -1532,11 +1800,14 @@
     }
   }
 
-  // ==================== QUEUE & EDIT FLOW (RAW-FIRST, NON-DESTRUCTIVE) ====================
+  // ==================== QUEUE & EDIT FLOW (SCAN -> AUTO-CROP -> AUTO-MAGIC -> TRAY) ====================
   async function processNextInQueue() {
     releaseEditorCanvases(true);
 
     if (state.pendingQueue.length === 0) {
+      hideProgress();
+      state.retakeIndex = -1;
+      state.insertAtIndex = -1;
       if (state.activeDocId) {
         renderWorkspace();
         showView('workspace');
@@ -1547,19 +1818,95 @@
       return;
     }
 
-    ensureActiveDoc();
-    state.editingIndex = -1;
+    const doc = ensureActiveDoc();
+    const isRetake = state.retakeIndex >= 0 && state.retakeIndex < state.pages.length;
+    const isInsert = !isRetake && state.insertAtIndex >= 0 && state.insertAtIndex <= state.pages.length;
+
     const nextItem = state.pendingQueue.shift();
     const rawBlob = nextItem.rawBlob;
     state.currentRawBlob = rawBlob;
     state.currentRotation = 0;
 
     try {
+      showProgress(state.pendingQueue.length > 0
+        ? `Auto-enhancing (${state.pendingQueue.length + 1} left)…`
+        : 'Auto-cropping & enhancing…');
+
       const decoded = await blobToCanvasWithMeta(rawBlob, MAX_RAW_SIDE);
       state.currentBaseRawCanvas = decoded.canvas;
       state.currentRawCanvas = state.currentBaseRawCanvas;
+
       const res = CVEngine.detectDocumentCorners(state.currentRawCanvas);
-      state.currentCorners = res.corners;
+      const corners = res.corners;
+      const confidence = Math.max(res.confidence || 0, nextItem.hintConfidence || 0);
+      const confident = res.detected && confidence >= 0.48;
+
+      // Streamlined UX: auto-crop + auto-Magic straight into Page Tray when confidence is good!
+      // Only interrupt with manual Crop screen when detection confidence is low.
+      if (confident && !nextItem.forceManualCrop) {
+        const finalC = await warpAndFilterInWorker(
+          state.currentRawCanvas,
+          corners,
+          MAX_WARP_SIDE,
+          false,
+          'magic',
+          0,
+          0
+        );
+        const [finalBlob, thumbBlob] = await Promise.all([
+          canvasToJpgBlob(finalC, 0.92),
+          canvasToJpgBlob(finalC, 0.76, 360)
+        ]);
+        const thumbDataUrl = makeThumbDataUrl(finalC, 360, 0.74);
+        releaseCanvas(finalC);
+
+        const existingId = isRetake ? state.pages[state.retakeIndex].id : null;
+        const pageObj = {
+          id: existingId || `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          docId: doc.id,
+          thumbDataUrl,
+          corners: corners.map((p) => ({ ...p })),
+          rotation: 0,
+          filter: 'magic',
+          brightness: 0,
+          contrast: 0,
+          flattenFolds: false
+        };
+        if (!window.ClearScanStore) {
+          pageObj._fallbackRawBlob = rawBlob;
+          pageObj._fallbackFinalBlob = finalBlob;
+        }
+
+        let saveOrder;
+        if (isRetake) {
+          saveOrder = state.retakeIndex;
+          state.pages[saveOrder] = pageObj;
+          state.retakeIndex = -1;
+          showToast(`Page ${saveOrder + 1} retaken`);
+        } else if (isInsert) {
+          saveOrder = state.insertAtIndex;
+          state.pages.splice(saveOrder, 0, pageObj);
+          state.insertAtIndex = saveOrder + 1;
+        } else {
+          saveOrder = state.pages.length;
+          state.pages.push(pageObj);
+        }
+
+        if (window.ClearScanStore) {
+          await ClearScanStore.savePage(doc.id, { ...pageObj, rawBlob, finalBlob, thumbBlob }, saveOrder);
+          if (isInsert) await ClearScanStore.syncPageOrder(doc.id, state.pages);
+        }
+        await syncActiveDocMeta(saveOrder === 0 ? (thumbBlob || finalBlob) : null);
+
+        await processNextInQueue();
+        return;
+      }
+
+      // Low confidence -> open 4-corner Cropper so user can verify/adjust corners
+      hideProgress();
+      state.editingIndex = isRetake ? state.retakeIndex : -1;
+      state.retakeIndex = -1;
+      state.currentCorners = corners;
       state.currentDetected = res.detected;
       state.currentFilter = 'magic';
       state.currentBrightness = 0;
@@ -1567,12 +1914,13 @@
       state.currentFlattenFolds = false;
       openCropView();
     } catch (_) {
+      hideProgress();
       showToast('Could not open photo');
       await processNextInQueue();
     }
   }
 
-  async function editExistingPage(idx) {
+  async function editExistingPage(idx, targetView = 'filter') {
     const page = state.pages[idx];
     if (!page) return;
     releaseEditorCanvases(true);
@@ -1584,6 +1932,7 @@
     }
 
     try {
+      showProgress('Loading page…');
       state.editingIndex = idx;
       state.currentRawBlob = blobs.rawBlob;
       state.currentRotation = ((page.rotation || 0) % 360 + 360) % 360;
@@ -1596,8 +1945,17 @@
       state.currentBrightness = page.brightness;
       state.currentContrast = page.contrast;
       state.currentFlattenFolds = page.flattenFolds === true;
-      openCropView();
+
+      if (targetView === 'crop') {
+        hideProgress();
+        openCropView();
+      } else {
+        await warpCurrentForFilter();
+        hideProgress();
+        openFilterView();
+      }
     } catch (_) {
+      hideProgress();
       releaseEditorCanvases(true);
       showToast('Could not load page');
     }
